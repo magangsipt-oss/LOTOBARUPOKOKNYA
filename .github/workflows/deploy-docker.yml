@@ -28,6 +28,8 @@ jobs:
     timeout-minutes: 30
     env:
       DEPLOY_HOST: 103.139.192.146
+      # SSH VPS pindah dari 22 ke 2222 (host key sama; 22 tidak lagi terjangkau).
+      DEPLOY_PORT: 2222
       DEPLOY_USER: admin
 
     steps:
@@ -64,6 +66,8 @@ jobs:
             echo "DOCKER_DEPLOY_KNOWN_HOSTS must pin $DEPLOY_HOST." >&2
             exit 1
           }
-          ssh -i "$key_file" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
+          # HostKeyAlias: cocokkan pin DOCKER_DEPLOY_KNOWN_HOSTS yang tercatat tanpa nomor port.
+          ssh -i "$key_file" -p "$DEPLOY_PORT" -o "HostKeyAlias=$DEPLOY_HOST" \
+            -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
             -o "UserKnownHostsFile=$known_hosts_file" -o ServerAliveInterval=30 \
             "$DEPLOY_USER@$DEPLOY_HOST" "${GITHUB_SHA}-${GITHUB_RUN_ID}" < "$RUNNER_TEMP/eloto-release.tar.gz"
