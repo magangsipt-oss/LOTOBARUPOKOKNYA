@@ -1,4 +1,4 @@
-// E-LOTO integrated BLE confirmation / shared SPI / single-owner GPS (NEW STABLE REVISION)
+// E-LOTO integrated BLE confirmation / multi-pekerjaan / reset paksa / kunci pemulihan / shared SPI / single-owner GPS (NEW STABLE REVISION)
 // Target: original dual-core ESP32 shield. See PANDUAN_ELOTO.md before upload.
 #include <Arduino.h>
 #include "../ServerDefaults.h"
@@ -354,13 +354,15 @@ enum SystemState {
     STATE_LOGOUT_SUCCESS, STATE_ALL_WORKERS_OUT, STATE_UNLOCKING, STATE_SYSTEM_READY_FINAL,
     STATE_WELCOME, STATE_GEOFENCE,
     // Ditambahkan di akhir agar nilai state lama di session.json tetap sama.
-    STATE_JOB_LIST
+    STATE_JOB_LIST,
+    STATE_SESSION_LOCKED   // Kunci pemulihan; tidak pernah disimpan ke SD.
 };
 
 String stateToString(SystemState s);
-// Total personel di unit untuk semua tim; jumlah per tim bebas. Ukuran JSON sesi/telemetri
-// mengikuti isi antrean, jadi naikkan hanya setelah heap diuji pada perangkat.
-const uint8_t MAX_WORKERS      = 20;
+// Total personel di unit untuk semua tim (pengawas + mekanik); jumlah per tim bebas.
+// Ukuran JSON sesi/telemetri mengikuti isi antrean: uji heap pada perangkat dengan 50 personel
+// (BLE butuh heap bebas >= BLE_INIT_MIN_FREE_HEAP). Batas teknis: topIndex bertipe int8_t.
+const uint8_t MAX_WORKERS      = 50;
 const uint8_t AUDIT_RING_SIZE  = 20;
 
 struct WorkerInfo {
@@ -432,6 +434,10 @@ struct NetworkJob {
     uint32_t epoch;    // Waktu UTC saat event terjadi; 0 bila jam belum sinkron (NTP/GPS)
     uint32_t eventMs;  // millis() saat event terjadi, untuk menghitung waktu bila jam sinkron belakangan
 };
+// Reset paksa mengirim satu event per personel sekaligus (sampai MAX_WORKERS) ditambah event
+// pengawas. Semuanya harus muat di antrean agar terkirim langsung dan tercatat di sesi aktif;
+// event yang tidak muat jatuh ke log offline dan backend mencatatnya tanpa nomor sesi.
+const UBaseType_t NETWORK_QUEUE_DEPTH = MAX_WORKERS + 14;
 // Nomor boot (NVS): millis() di log offline hanya berarti pada boot yang sama.
 uint32_t offlineBootId = 0;
 // Jaringan task boleh menunggu SD lebih lama (mis. selama relay aktif) agar event offline tidak hilang.
@@ -486,6 +492,26 @@ String activeFuelmanName = "";
 const uint32_t REFUEL_MIN_TAP_OUT_MS = 60000;
 uint32_t activeFuelmanSinceMs = 0;
 bool activeFuelmanSinceKnown = false; // false setelah restart: waktu tap masuk tidak diketahui
+// true bila simpan sesi terakhir gagal; loop() mengulang agar antrean di SD tidak tertinggal.
+bool sessionSavePending   = false;
+const unsigned long SESSION_SAVE_RETRY_MS = 2000;
+// Reset paksa di layar TAPPING KELUAR / OTORISASI AKHIR (personel lupa tapping keluar):
+// tahan OK 3 detik, lalu kartu pengawas pekerjaan terpilih, atau pengawas lain (ambil alih), di-tap.
+// Hanya berlaku untuk pekerjaan yang sedang dipilih (activeTeam). Tidak disimpan ke SD (batal saat reboot).
+bool forceExitArmed       = false;
+unsigned long forceExitArmedAt = 0;
+SystemState forceExitArmedState = STATE_MEKANIK_OUT;   // Layar saat reset paksa disiapkan.
+const unsigned long FORCE_EXIT_TIMEOUT_MS = 30000;
+// Penanda sesi di NVS (flash internal, tidak bergantung SD): jumlah personel tercatat di unit
+// dan UID pengawas utama (agar kartunya tetap dikenali saat SD dan server tidak tersedia).
+uint8_t nvsSessionCount   = 0;
+String nvsLeadUid         = "";
+bool nvsSessionKnown      = false;
+// Kunci pemulihan: NVS mencatat personel di unit, tapi sesi di SD tidak terbaca/tidak lengkap.
+bool sessionRecoveryLock  = false;
+uint8_t recoveryExpectedCount = 0;
+uint8_t recoveryFoundCount    = 0;
+const char *recoveryReason    = "";
 int8_t lastMekanikDisplayCount = -99;
 int8_t initialMekanikOutCount  = -1;
 bool isAddingFromMenu          = false;
@@ -549,8 +575,9 @@ public:
     TFT_GUARDED(drawCircle)
     TFT_GUARDED(drawFastHLine)
     TFT_GUARDED(drawFastVLine)
-    // Ikon BLE di header memakai drawLine tiap detik; tanpa kunci ia menyela transfer SD core 0.
+    // Ikon header digambar ulang tiap detik; tanpa kunci ia menyela transfer SD core 0.
     TFT_GUARDED(drawLine)
+    TFT_GUARDED(drawWideLine)
     TFT_GUARDED(drawPixel)
     TFT_GUARDED(drawRect)
     TFT_GUARDED(drawRoundRect)
@@ -738,6 +765,7 @@ WorkerInfo lookupCardForTap(String uid);
 bool deviceHasNetwork();
 void rebuildCachedQueueString();
 void logAuditAsync(String event, String uid);
+void openInstallRelay();
 void loadUsersToRAM();
 void drawScreen();
 extern int geoCount;
@@ -781,6 +809,10 @@ void drawGeofenceWarning();
 void drawGeofencePage();
 void geoScanTask(void *unused);
 void removeQueueAt(int index);
+void approveForcedExit(const String &uid, const WorkerInfo &card, bool takeover);
+void overrideSessionRecovery(const String &uid, const WorkerInfo &card);
+void completeTeamSupervisorExit(int lead, const String &uid, const WorkerInfo &card, const char *statusOverride);
+void retryLockedSessionLoad();
 void drawCornerAccents(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t color);
 void drawDecorativeLine(int16_t y, uint16_t color);
 void loadConfigFromSD();
@@ -1205,74 +1237,86 @@ bool tft_output(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t* bitmap) 
     return 1;
 }
 
-// Gambar ikon Bluetooth pada indikator.
-void drawBluetoothIcon(int16_t cx, int16_t cy, uint16_t color) {
-    tft.drawFastVLine(cx, cy - 7, 15, color);
-    tft.drawLine(cx, cy - 7, cx + 4, cy - 3, color);
-    tft.drawLine(cx + 4, cy - 3, cx - 4, cy + 3, color);
-    tft.drawLine(cx - 4, cy - 3, cx + 4, cy + 3, color);
-    tft.drawLine(cx + 4, cy + 3, cx, cy + 7, color);
-}
-
-// Tata letak header 480x42: [GPS][Bluetooth][SD] ... jam ... [WiFi ON/OFF][baterai %].
+// Header gaya status bar ponsel: bar merah 30 px, ikon putih setinggi 14 px (y 8..22, dasar sejajar),
+// teks FreeSansBold 9pt. Status tidak aktif = ikon pudar + silang kecil. Posisi tetap seperti sebelumnya:
+//   [GPS 10..27] [BT 42..50 + jumlah] [SD 84..93]   jam di tengah layar   [Wi-Fi 392..412] [baterai 429..467]
 // Ikon putih di atas merah; warna RGB eksplisit karena TFT_GREEN/TFT_YELLOW dipetakan ke tema merah-putih.
-const int16_t HEADER_CLOCK_X = 108;
-const int16_t HEADER_CLOCK_W = 228;
+const int16_t HEADER_H = 30;
+const int16_t HEADER_CY = HEADER_H / 2;
+const int16_t HEADER_ICON_BOTTOM = 22;
+// Area konten semua layar tetap mulai y=42; sisa di bawah header diisi warna latar.
+const int16_t HEADER_CONTENT_TOP = 42;
+const int16_t HEADER_CLOCK_X = 180;
+const int16_t HEADER_CLOCK_W = 120;
+// Sisi kanan layar sebagian tertutup bingkai casing: baterai berhenti 12 px dari tepi.
+const int16_t HEADER_RIGHT_EDGE = 468;
 const uint16_t HEADER_INK = ELOTO_BG;
 const uint16_t HEADER_PAPER = ELOTO_HEADER;
+const uint16_t HEADER_DIM = 0xFC71;     // RGB(255,140,140): putih pudar di atas merah
+const uint16_t HEADER_CHARGE = 0x362B;  // RGB(52,199,89): hijau saat mengisi daya
+const uint16_t HEADER_LOW = 0xFE60;     // RGB(255,204,0): kuning saat baterai <= 20%
 const uint16_t COLOR_PURE_BLACK = 0x0000;
 
-// Tanda silang kecil (lingkaran putih, X merah) untuk status belum siap.
-void drawHeaderCross(int16_t cx, int16_t cy) {
-    tft.fillCircle(cx, cy, 6, HEADER_INK);
-    tft.drawLine(cx - 3, cy - 3, cx + 3, cy + 3, HEADER_PAPER);
-    tft.drawLine(cx - 2, cy - 3, cx + 3, cy + 2, HEADER_PAPER);
-    tft.drawLine(cx + 3, cy - 3, cx - 3, cy + 3, HEADER_PAPER);
-    tft.drawLine(cx + 2, cy - 3, cx - 3, cy + 2, HEADER_PAPER);
+void setHeaderFont() {
+    tft.setFreeFont(&FreeSansBold9pt7b);
 }
 
-// Ikon sinyal GPS: empat batang naik; terisi penuh saat posisi terkunci, kosong + silang bila belum.
-void drawGpsSignalIcon(int16_t x, int16_t baseY, bool hasFix) {
-    tft.fillRect(x - 2, 4, 40, 34, HEADER_PAPER);
-    for (uint8_t i = 0; i < 4; i++) {
-        int16_t h = 6 + i * 5;
-        int16_t bx = x + i * 6;
-        if (hasFix) tft.fillRect(bx, baseY - h, 4, h, HEADER_INK);
-        else tft.drawRect(bx, baseY - h, 4, h, HEADER_INK);
-    }
-    if (!hasFix) drawHeaderCross(x + 23, baseY - 3);
+// Ikon Bluetooth 9x14 px.
+void drawBluetoothIcon(int16_t cx, int16_t cy, uint16_t color) {
+    const float w = 1.6f;
+    tft.drawWideLine(cx, cy - 7, cx, cy + 7, w, color, HEADER_PAPER);
+    tft.drawWideLine(cx, cy - 7, cx + 4, cy - 3, w, color, HEADER_PAPER);
+    tft.drawWideLine(cx + 4, cy - 3, cx - 4, cy + 3, w, color, HEADER_PAPER);
+    tft.drawWideLine(cx - 4, cy - 3, cx + 4, cy + 3, w, color, HEADER_PAPER);
+    tft.drawWideLine(cx + 4, cy + 3, cx, cy + 7, w, color, HEADER_PAPER);
 }
 
-// Ikon kartu SD dengan sudut terpotong; silang bila kartu tidak terbaca.
-void drawSdCardIcon(int16_t x, int16_t y, bool mounted) {
-    tft.fillRect(x - 2, 4, 26, 34, HEADER_PAPER);
-    tft.fillRect(x + 4, y, 10, 20, HEADER_INK);
-    tft.fillRect(x, y + 4, 14, 16, HEADER_INK);
-    tft.fillTriangle(x, y + 4, x + 4, y, x + 4, y + 4, HEADER_INK);
-    for (uint8_t i = 0; i < 3; i++) tft.fillRect(x + 4 + i * 3, y + 2, 2, 5, HEADER_PAPER);
-    if (!mounted) drawHeaderCross(x + 15, y + 17);
-}
-
-// Status Wi-Fi: ikon gelombang dan teks ON/OFF.
-void drawWifiStatus(int16_t x, bool connected) {
-    tft.fillRect(x - 2, 4, 58, 34, HEADER_PAPER);
-    int16_t cx = x + 8, cy = 28;
-    tft.fillCircle(cx, cy, 2, HEADER_INK);
-    tft.drawArc(cx, cy, 8, 6, 135, 225, HEADER_INK, HEADER_PAPER);
-    tft.drawArc(cx, cy, 14, 12, 135, 225, HEADER_INK, HEADER_PAPER);
-    tft.setTextDatum(ML_DATUM);
-    tft.setTextColor(HEADER_INK, HEADER_PAPER);
+// Kembalikan gaya teks ke bawaan layar lain (rata tengah, font 9pt) setelah menggambar header.
+void restoreHeaderTextStyle() {
+    tft.setTextDatum(MC_DATUM);
     setStoryFont(9);
-    tft.drawString(connected ? "ON" : "OFF", x + 22, 21);
 }
 
-// Warna isi baterai mengikuti tingkat: hijau, hijau muda, kuning, oranye, merah.
-uint16_t batteryLevelColor(int percent) {
-    if (percent >= 80) return tft.color565(19, 176, 9);
-    if (percent >= 60) return tft.color565(154, 205, 50);
-    if (percent >= 40) return tft.color565(255, 214, 10);
-    if (percent > 20) return tft.color565(255, 140, 0);
-    return tft.color565(225, 29, 29);
+// Silang kecil 6x5 px di pojok kanan bawah ikon untuk status belum siap.
+void drawHeaderCross(int16_t cx, int16_t cy) {
+    for (int16_t dx = 0; dx < 2; dx++) {
+        tft.drawLine(cx - 2 + dx, cy - 2, cx + 2 + dx, cy + 2, HEADER_INK);
+        tft.drawLine(cx - 2 + dx, cy + 2, cx + 2 + dx, cy - 2, HEADER_INK);
+    }
+}
+
+// Sinyal GPS: empat batang naik (lebar 3 px, tinggi 5..14 px); putih saat fix, pudar + silang bila belum.
+void drawGpsSignalIcon(int16_t x, bool hasFix) {
+    tft.fillRect(x - 4, 0, 32, HEADER_H, HEADER_PAPER);
+    uint16_t color = hasFix ? HEADER_INK : HEADER_DIM;
+    for (uint8_t i = 0; i < 4; i++) {
+        int16_t h = 5 + i * 3;
+        tft.fillRect(x + i * 5, HEADER_ICON_BOTTOM - h, 3, h, color);
+    }
+    if (!hasFix) drawHeaderCross(x + 22, HEADER_ICON_BOTTOM - 2);
+}
+
+// Ikon kartu SD 10x14 px dengan sudut terpotong; pudar + silang bila kartu tidak terbaca.
+void drawSdCardIcon(int16_t x, bool mounted) {
+    const int16_t w = 10, h = 14, y = HEADER_ICON_BOTTOM - h;
+    tft.fillRect(x - 6, 0, 24, HEADER_H, HEADER_PAPER);
+    uint16_t color = mounted ? HEADER_INK : HEADER_DIM;
+    tft.fillRect(x + 3, y, w - 3, h, color);
+    tft.fillRect(x, y + 3, w, h - 3, color);
+    tft.fillTriangle(x, y + 3, x + 3, y, x + 3, y + 3, color);
+    for (uint8_t i = 0; i < 3; i++) tft.fillRect(x + 4 + i * 2, y + 1, 1, 3, HEADER_PAPER);
+    if (!mounted) drawHeaderCross(x + w + 3, HEADER_ICON_BOTTOM - 2);
+}
+
+// Wi-Fi gaya ponsel: kipas tiga tingkat 20x14 px; pudar + silang bila belum terhubung.
+void drawWifiStatus(int16_t cx, bool connected) {
+    tft.fillRect(cx - 14, 0, 30, HEADER_H, HEADER_PAPER);
+    uint16_t color = connected ? HEADER_INK : HEADER_DIM;
+    const int16_t cy = HEADER_ICON_BOTTOM;
+    tft.drawArc(cx, cy, 4, 0, 135, 225, color, HEADER_PAPER);
+    tft.drawArc(cx, cy, 9, 6, 135, 225, color, HEADER_PAPER);
+    tft.drawArc(cx, cy, 14, 11, 135, 225, color, HEADER_PAPER);
+    if (!connected) drawHeaderCross(cx + 10, cy - 2);
 }
 
 // Ikon petir: tanda sedang diisi daya, atau peringatan "isi daya" saat baterai <= 20%.
@@ -1281,45 +1325,62 @@ void drawChargeBolt(int16_t cx, int16_t cy, uint16_t color) {
     tft.fillTriangle(cx - 1, cy - 1, cx + 4, cy - 1, cx - 2, cy + 6, color);
 }
 
-// Baterai di paling kanan: isi berwarna sesuai persen, angka persen, dan petir saat mengisi / lemah.
-void drawBatteryIndicator(int16_t x, int percent, bool charging, bool blinkOn) {
-    tft.fillRect(x - 2, 4, 480 - x + 2, 34, HEADER_PAPER);
-    const int16_t y = 13, w = 28, h = 16;
-    tft.fillRect(x, y, w, h, HEADER_INK);
-    tft.fillRect(x + w, y + 5, 3, h - 10, HEADER_INK);
-    if (percent >= 0) {
-        int16_t fill = (int16_t)((w - 4) * constrain(percent, 0, 100) / 100);
-        if (percent > 0 && fill < 2) fill = 2;
-        tft.fillRect(x + 2, y + 2, fill, h - 4, batteryLevelColor(percent));
+// Baterai gaya ponsel 36x16 px, kepala di kanan, angka persen di dalam badan. Isi tumbuh dari kiri:
+// putih normal, hijau saat mengisi, kuning saat <= 20%. Petir di kiri baterai saat mengisi (menyala)
+// atau baterai <= 20% (berkedip). Tanpa sensor: badan pudar berisi "--".
+void drawBatteryIndicator(int16_t rightX, int percent, bool charging, bool blinkOn) {
+    const int16_t w = 36, h = 16, r = 4;
+    const int16_t x = rightX - 3 - w;
+    const int16_t y = HEADER_CY - h / 2;
+    tft.fillRect(x - 11, 0, 480 - (x - 11), HEADER_H, HEADER_PAPER);
+    bool known = percent >= 0;
+    int level = known ? constrain(percent, 0, 100) : 0;
+    tft.fillRoundRect(x, y, w, h, r, HEADER_DIM);
+    tft.fillRect(x + w + 1, y + 5, 2, h - 10, level >= 100 ? HEADER_INK : HEADER_DIM);
+    if (known && level > 0) {
+        int16_t fillW = (int16_t)(w * level / 100);
+        if (fillW < 2) fillW = 2;
+        uint16_t fillColor = charging ? HEADER_CHARGE : (level <= 20 ? HEADER_LOW : HEADER_INK);
+        // Potong badan bulat penuh ke lebar isi agar sudut kiri tetap membulat.
+        tft.setViewport(x, y, fillW, h, false);
+        tft.fillRoundRect(x, y, w, h, r, fillColor);
+        tft.resetViewport();
     }
-    bool lowWarning = percent >= 0 && percent <= 20 && !charging;
-    if (charging || (lowWarning && blinkOn)) drawChargeBolt(x + w / 2, y + h / 2, COLOR_PURE_BLACK);
-    tft.setTextDatum(MR_DATUM);
-    tft.setTextColor(HEADER_INK, HEADER_PAPER);
-    setStoryFont(9);
-    tft.drawString(percent >= 0 ? String(percent) + "%" : String("--"), 477, 21);
+    bool lowWarning = known && level <= 20 && !charging;
+    if (charging || (lowWarning && blinkOn)) drawChargeBolt(x - 6, HEADER_CY, HEADER_INK);
+    tft.setTextDatum(MC_DATUM);
+    tft.setTextColor(COLOR_PURE_BLACK);
+    setHeaderFont();
+    tft.drawString(known ? String(level) : String("--"), x + w / 2, HEADER_CY - 1);
 }
 
-// Tampilkan jumlah tag BLE pada header: ikon Bluetooth dan jumlah tag ("--" bila pemindai bermasalah).
+// Status BLE: ikon Bluetooth + jumlah tag di sebelahnya; pudar + silang bila tidak ada tag
+// atau pemindai bermasalah.
 void drawBleBadge(bool isConnected) {
     (void)isConnected;
-    tft.fillRect(40, 4, 40, 34, HEADER_PAPER);
-    drawBluetoothIcon(46, 21, HEADER_INK);
-    tft.setTextDatum(ML_DATUM);
-    tft.setTextColor(HEADER_INK, HEADER_PAPER);
-    setStoryFont(9);
-    String bleText = geoCount > 0 ? String(geoCount) : (geoHealthy ? "0" : "--");
-    tft.drawString(bleText, 54, 21);
+    const int16_t cx = 46;
+    tft.fillRect(38, 0, 40, HEADER_H, HEADER_PAPER);
+    bool active = geoHealthy && geoCount > 0;
+    drawBluetoothIcon(cx, HEADER_CY, active ? HEADER_INK : HEADER_DIM);
+    if (active) {
+        tft.setTextDatum(ML_DATUM);
+        tft.setTextColor(HEADER_INK);
+        setHeaderFont();
+        tft.drawString(String(geoCount > 99 ? 99 : geoCount), cx + 8, HEADER_CY);
+    } else {
+        drawHeaderCross(cx + 7, HEADER_ICON_BOTTOM - 2);
+    }
 }
 
 // Gambar semua ikon status header (GPS, BLE, SD, Wi-Fi, baterai).
 void drawHeaderStatus() {
-    drawGpsSignalIcon(8, 31, hasValidGpsFix());
+    drawGpsSignalIcon(10, hasValidGpsFix());
     drawBleBadge(geoHealthy && (geoCount > 0));
-    drawSdCardIcon(84, 11, sdCardMounted);
+    drawSdCardIcon(84, sdCardMounted);
     bool wifiReady = WiFi.status() == WL_CONNECTED && WiFi.localIP().toString() != "0.0.0.0";
-    drawWifiStatus(340, wifiReady);
-    drawBatteryIndicator(400, batteryPercent, batteryCharging, (millis() / 1000) % 2 == 0);
+    drawWifiStatus(402, wifiReady);
+    drawBatteryIndicator(HEADER_RIGHT_EDGE, batteryPercent, batteryCharging, (millis() / 1000) % 2 == 0);
+    restoreHeaderTextStyle();
 }
 
 // Format angka waktu minimal dua digit.
@@ -1330,31 +1391,24 @@ String twoDigits(unsigned long value) {
 // Perbarui jam sesi pada header TFT. Di luar sesi LOTO, header menampilkan lama box menyala.
 void updateHeaderClock(bool forceRedraw) {
     static String lastClockText = "";
+    String clockText;
     if (!isSessionActive) {
-        String powerText = formatPowerOnTime(powerOnSeconds());
-        if (!forceRedraw && powerText == lastClockText) return;
-        lastClockText = powerText;
-        tft.fillRect(HEADER_CLOCK_X, 4, HEADER_CLOCK_W, 34, TFT_NAVY);
-        tft.setTextDatum(MC_DATUM);
-        tft.setTextColor(ELOTO_BG, ELOTO_HEADER);
-        setStoryFont(9);
-        tft.drawString(powerText, HEADER_CLOCK_X + HEADER_CLOCK_W / 2, 21);
-        return;
+        clockText = formatPowerOnTime(powerOnSeconds());
+    } else {
+        unsigned long elapsedSeconds = (millis() - sessionStartTime) / 1000;
+        clockText = twoDigits(elapsedSeconds / 3600) + ":" +
+                    twoDigits((elapsedSeconds / 60) % 60) + ":" +
+                    twoDigits(elapsedSeconds % 60);
     }
-
-    unsigned long elapsedSeconds = (millis() - sessionStartTime) / 1000;
-    String clockText = twoDigits(elapsedSeconds / 3600) + ":" +
-                        twoDigits((elapsedSeconds / 60) % 60) + ":" +
-                        twoDigits(elapsedSeconds % 60);
-
     if (!forceRedraw && clockText == lastClockText) return;
     lastClockText = clockText;
 
-    tft.fillRect(HEADER_CLOCK_X, 4, HEADER_CLOCK_W, 34, TFT_NAVY);
+    tft.fillRect(HEADER_CLOCK_X, 0, HEADER_CLOCK_W, HEADER_H, HEADER_PAPER);
     tft.setTextDatum(MC_DATUM);
-    tft.setTextColor(ELOTO_BG, ELOTO_HEADER);
-    setStoryFont(9);
-    tft.drawString(clockText, HEADER_CLOCK_X + HEADER_CLOCK_W / 2, 21);
+    tft.setTextColor(HEADER_INK);
+    setHeaderFont();
+    tft.drawString(clockText, HEADER_CLOCK_X + HEADER_CLOCK_W / 2, HEADER_CY);
+    restoreHeaderTextStyle();
 }
 
 // Perkiraan isi baterai Li-ion 1 sel dari tegangan istirahat. Saat mengisi, tegangan naik sehingga
@@ -1422,8 +1476,8 @@ void serviceBattery() {
 
 // Gambar header: ikon status di kiri dan kanan, jam sesi / lama menyala di tengah.
 void drawTftHeader() {
-    tft.fillRect(0, 0, 480, 42, TFT_NAVY);
-    tft.drawFastHLine(0, 41, 480, ELOTO_BG);
+    tft.fillRect(0, 0, 480, HEADER_H, HEADER_PAPER);
+    tft.fillRect(0, HEADER_H, 480, HEADER_CONTENT_TOP - HEADER_H, ELOTO_BG);
     updateHeaderClock(true);
     drawHeaderStatus();
 }
@@ -2186,7 +2240,10 @@ bool isTapEventName(String event) {
             event.indexOf("MECHANIC_LOG_IN") != -1 ||
             event.indexOf("MECHANIC_LOG_OUT") != -1 ||
             event.indexOf("REFUEL_START") != -1 ||
-            event.indexOf("REFUEL_END") != -1;
+            event.indexOf("REFUEL_END") != -1 ||
+            event.indexOf("MECHANIC_FORCED_OUT") != -1 ||
+            event.indexOf("SUPERVISOR_FORCED_OUT") != -1 ||
+            event.indexOf("SUPERVISOR_TAKEOVER") != -1;
 }
 
 // Kenali variasi nama peran pengawas.
@@ -2363,7 +2420,9 @@ const uint32_t GEO_TAG_TIMEOUT_MS = 25000;
 const uint32_t GEO_WARNING_DELAY_MS = 3000;
 // HTTPS pauses the scanner; keep health valid across one TLS request.
 const uint32_t GEO_SCANNER_STALE_MS = 30000;
-const uint8_t GEO_MAX_TAGS = 20;
+// Muat iTag seluruh personel plus beberapa iTag asing di sekitar; overflow membuat status BLE tidak valid.
+const uint8_t GEO_MAX_TAGS = MAX_WORKERS + 14;
+static_assert(MAX_WORKERS + 14 <= 255, "GEO_MAX_TAGS harus muat di uint8_t");
 // Tag hilang bila tidak terlihat selama 30 detik pemindaian aktif; jeda HTTPS tidak ikut dihitung.
 // iTag murah memancar tiap 1-3 detik dan kadang terlewat, jadi batas pendek membuat tag berkedip.
 const uint32_t GEO_TAG_SCAN_TIMEOUT_MS = 30000;
@@ -2654,7 +2713,8 @@ bool geoMacBoundInQueue(const char *mac) {
 void serviceGeofence() {
     uint32_t now = millis();
     int count; uint32_t heartbeat; bool completed, overflow;
-    GeoTag tags[GEO_MAX_TAGS];
+    // Static: hanya dipanggil dari loop(); array besar tidak muat aman di stack loop 8 KB.
+    static GeoTag tags[GEO_MAX_TAGS];
     portENTER_CRITICAL(&geoMux);
     count = geoTagCount; heartbeat = geoScanHeartbeat;
     completed = geoScanCompleted; overflow = geoOverflow;
@@ -2697,7 +2757,10 @@ void serviceGeofence() {
     }
     if (queueChanged) saveSessionToSD();
 
-    GeoSlotSnap slots[MAX_WORKERS];
+    // Hanya status ringkas per personel yang disimpan di sini; uid/sid/mac disalin dari antrean
+    // langsung ke geoSlotSnap saat ada perubahan, jadi tidak perlu buffer slot 3 KB.
+    static bool slotPresent[MAX_WORKERS];
+    static int8_t slotRssi[MAX_WORKERS];
     uint8_t slotCount = 0;
     int untagged = 0;
     bool anyPending = false;
@@ -2706,23 +2769,22 @@ void serviceGeofence() {
         for (; *text; ++text) signature = (signature ^ (uint8_t)*text) * 16777619UL;
         signature = (signature ^ 0xFF) * 16777619UL;
     };
-    for (int i = 0; i <= safetyQueue.topIndex && slotCount < MAX_WORKERS; ++i) {
-        WorkerInfo &worker = safetyQueue.workers[i];
-        GeoSlotSnap &slot = slots[slotCount++];
-        memset(&slot, 0, sizeof(slot));
-        strlcpy(slot.mac, worker.bleMac, sizeof(slot.mac));
-        strlcpy(slot.sid, worker.sid.c_str(), sizeof(slot.sid));
-        strlcpy(slot.uid, worker.uid.c_str(), sizeof(slot.uid));
-        slot.pending = !worker.bleMac[0] && worker.bleBindSince != 0;
-        if (slot.pending) anyPending = true;
+    for (int i = 0; i <= safetyQueue.topIndex && slotCount < MAX_WORKERS; ++i, ++slotCount) {
+        const WorkerInfo &worker = safetyQueue.workers[i];
+        bool pending = !worker.bleMac[0] && worker.bleBindSince != 0;
+        bool present = false;
+        int rssi = 0;
+        if (pending) anyPending = true;
         if (worker.bleMac[0]) {
             for (int t = 0; t < count; ++t) {
-                if (strcasecmp(tags[t].mac, worker.bleMac) == 0) { slot.present = true; slot.rssi = tags[t].rssi; break; }
+                if (strcasecmp(tags[t].mac, worker.bleMac) == 0) { present = true; rssi = tags[t].rssi; break; }
             }
-        } else if (!slot.pending) {
+        } else if (!pending) {
             ++untagged;
         }
-        mix(slot.uid); mix(slot.mac); mix(slot.present ? "1" : "0"); mix(slot.pending ? "P" : "-");
+        slotPresent[i] = present;
+        slotRssi[i] = (int8_t)constrain(rssi, -128, 127);
+        mix(worker.uid.c_str()); mix(worker.bleMac); mix(present ? "1" : "0"); mix(pending ? "P" : "-");
     }
     int unknown = 0;
     for (int t = 0; t < count; ++t) {
@@ -2735,8 +2797,18 @@ void serviceGeofence() {
     static uint32_t lastSignature = 0;
     if (signature != lastSignature) {
         lastSignature = signature;
+        // Salinan string singkat tanpa alokasi, setara memcpy snapshot lama di bawah kunci yang sama.
         portENTER_CRITICAL(&geoMux);
-        memcpy(geoSlotSnap, slots, sizeof(GeoSlotSnap) * slotCount);
+        for (uint8_t i = 0; i < slotCount; ++i) {
+            const WorkerInfo &worker = safetyQueue.workers[i];
+            GeoSlotSnap &slot = geoSlotSnap[i];
+            strlcpy(slot.mac, worker.bleMac, sizeof(slot.mac));
+            strlcpy(slot.sid, worker.sid.c_str(), sizeof(slot.sid));
+            strlcpy(slot.uid, worker.uid.c_str(), sizeof(slot.uid));
+            slot.pending = !worker.bleMac[0] && worker.bleBindSince != 0;
+            slot.present = slotPresent[i];
+            slot.rssi = slotRssi[i];
+        }
         geoSlotSnapCount = slotCount;
         ++geoSnapVersion;
         portEXIT_CRITICAL(&geoMux);
@@ -2781,38 +2853,45 @@ void reportBlePresence() {
     if (!(changed && uint32_t(now - lastSentAt) >= 3000) && uint32_t(now - lastSentAt) < heartbeatMs) return;
     if (bleBindingActive && uint32_t(now - lastSentAt) < heartbeatMs) return;
 
-    GeoSlotSnap slots[MAX_WORKERS];
-    uint8_t slotCount;
-    char macs[GEO_MAX_TAGS][18];
-    uint8_t tagCount;
-    portENTER_CRITICAL(&geoMux);
-    slotCount = geoSlotSnapCount;
-    memcpy(slots, geoSlotSnap, sizeof(GeoSlotSnap) * slotCount);
-    tagCount = geoTagCount;
-    for (uint8_t i = 0; i < tagCount; ++i) memcpy(macs[i], geoTags[i].mac, sizeof(macs[i]));
-    portEXIT_CRITICAL(&geoMux);
+    // Salinan di heap sementara: stack NetworkTask disisakan untuk TLS, dan array static akan
+    // memakan heap permanen. Semua dilepas sebelum HTTPS dimulai.
+    struct MacText { char v[18]; };
+    String payload;
+    uint8_t slotCount, tagCount;
+    {
+        std::unique_ptr<GeoSlotSnap[]> slots(new (std::nothrow) GeoSlotSnap[MAX_WORKERS]);
+        std::unique_ptr<MacText[]> macs(new (std::nothrow) MacText[GEO_MAX_TAGS]);
+        if (!slots || !macs) return;  // heap sempit: coba lagi pada panggilan berikutnya
+        portENTER_CRITICAL(&geoMux);
+        slotCount = geoSlotSnapCount;
+        memcpy(slots.get(), geoSlotSnap, sizeof(GeoSlotSnap) * slotCount);
+        tagCount = geoTagCount;
+        for (uint8_t i = 0; i < tagCount; ++i) memcpy(macs[i].v, geoTags[i].mac, sizeof(macs[i].v));
+        portEXIT_CRITICAL(&geoMux);
 
-    lastSentAt = now;
-    lastSentVersion = version;
-    sentOnce = true;
-    retryPending = false;
+        lastSentAt = now;
+        lastSentVersion = version;
+        sentOnce = true;
+        retryPending = false;
 
-    DynamicJsonDocument doc(3072);
-    doc["id_box"] = getDeviceId();
-    doc["scan_ok"] = geoHealthy;
-    JsonArray tags = doc.createNestedArray("ble_tags");
-    for (uint8_t i = 0; i < tagCount; ++i) tags.add((const char *)macs[i]);
-    JsonArray slotArray = doc.createNestedArray("ble_slots");
-    for (uint8_t i = 0; i < slotCount; ++i) {
-        JsonObject slot = slotArray.createNestedObject();
-        slot["slot"] = i + 1;
-        slot["sid"] = (const char *)slots[i].sid;
-        slot["uid"] = (const char *)slots[i].uid;
-        if (slots[i].mac[0]) slot["mac"] = (const char *)slots[i].mac;
-        else slot["mac"] = nullptr;
-        slot["present"] = slots[i].present;
-        slot["pending"] = slots[i].pending;
-        if (slots[i].present) slot["rssi"] = slots[i].rssi;
+        DynamicJsonDocument doc(3072);
+        doc["id_box"] = getDeviceId();
+        doc["scan_ok"] = geoHealthy;
+        JsonArray tags = doc.createNestedArray("ble_tags");
+        for (uint8_t i = 0; i < tagCount; ++i) tags.add((const char *)macs[i].v);
+        JsonArray slotArray = doc.createNestedArray("ble_slots");
+        for (uint8_t i = 0; i < slotCount; ++i) {
+            JsonObject slot = slotArray.createNestedObject();
+            slot["slot"] = i + 1;
+            slot["sid"] = (const char *)slots[i].sid;
+            slot["uid"] = (const char *)slots[i].uid;
+            if (slots[i].mac[0]) slot["mac"] = (const char *)slots[i].mac;
+            else slot["mac"] = nullptr;
+            slot["present"] = slots[i].present;
+            slot["pending"] = slots[i].pending;
+            if (slots[i].present) slot["rssi"] = slots[i].rssi;
+        }
+        serializeJson(doc, payload);
     }
 
     ServerHttpClient http;
@@ -2824,8 +2903,6 @@ void reportBlePresence() {
     http.addHeader("Content-Type", "application/json");
     http.addHeader("X-Device-Id", getDeviceId());
     http.setTimeout(2500);
-    String payload;
-    serializeJson(doc, payload);
     int httpCode = http.POST(payload);
     Serial.printf("[BLE_PRESENCE] POST tags=%u slots=%u => HTTP %d\n",
         (unsigned int)tagCount, (unsigned int)slotCount, httpCode);
@@ -2845,11 +2922,13 @@ void drawGeofencePage() {
     tft.setTextColor(ELOTO_HEADER, ELOTO_BG);
     tft.drawString("KONFIRMASI GEOFENCE / BLE", 240, 72);
 
-    GeoSlotSnap slots[MAX_WORKERS];
+    // Hanya 5 baris yang tampil; salin seperlunya agar stack loop tidak terbebani.
+    const uint8_t MAX_ROWS = 5;
+    GeoSlotSnap slots[MAX_ROWS];
     uint8_t slotCount;
     portENTER_CRITICAL(&geoMux);
     slotCount = geoSlotSnapCount;
-    memcpy(slots, geoSlotSnap, sizeof(GeoSlotSnap) * slotCount);
+    memcpy(slots, geoSlotSnap, sizeof(GeoSlotSnap) * min<uint8_t>(slotCount, MAX_ROWS));
     portEXIT_CRITICAL(&geoMux);
 
     setStoryFont(9);
@@ -2857,7 +2936,6 @@ void drawGeofencePage() {
         tft.setTextColor(ELOTO_MUTED, ELOTO_BG);
         tft.drawString("BELUM ADA PERSONEL TAP", 240, 150);
     }
-    const uint8_t MAX_ROWS = 5;
     tft.setTextDatum(TL_DATUM);
     for (uint8_t i = 0; i < slotCount && i < MAX_ROWS; ++i) {
         int16_t rowY = 92 + i * 26;
@@ -3371,6 +3449,7 @@ String stateToString(SystemState s) {
         case STATE_SYSTEM_READY_FINAL: return "SYSTEM_READY_FINAL";
         case STATE_WELCOME: return "WELCOME";
         case STATE_JOB_LIST: return "JOB_LIST";
+        case STATE_SESSION_LOCKED: return "SESSION_LOCKED";
         default: return "UNKNOWN";
     }
 }
@@ -3810,10 +3889,52 @@ void rebuildCachedQueueString() {
     }
 }
 
+// Baca penanda sesi di NVS: jumlah personel (0 = tidak ada sesi berisi personel) dan UID pengawas.
+void readNvsSessionMarker() {
+    nvsSessionCount = 0;
+    nvsLeadUid = "";
+    Preferences prefs;
+    if (prefs.begin("eloto_ses", true)) { // Gagal = namespace belum ada = belum pernah ada sesi.
+        nvsSessionCount = prefs.getUChar("n", 0);
+        if (prefs.isKey("u")) nvsLeadUid = prefs.getString("u", "");
+        prefs.end();
+    }
+    nvsSessionKnown = true;
+}
+
+// Catat penanda sesi di NVS; hanya menulis bila nilainya berubah (hemat siklus flash).
+void writeNvsSessionMarker(uint8_t count, const String &leadUid) {
+    if (nvsSessionKnown && count == nvsSessionCount && leadUid == nvsLeadUid) return;
+    Preferences prefs;
+    if (!prefs.begin("eloto_ses", false)) {
+        Serial.println("[SESSION] NVS tidak bisa dibuka; penanda sesi tidak diperbarui");
+        return;
+    }
+    bool countOk = prefs.putUChar("n", count) == sizeof(uint8_t);
+    bool leadOk = leadUid.length() == 0 ? (!prefs.isKey("u") || prefs.remove("u"))
+                                        : prefs.putString("u", leadUid) == leadUid.length();
+    prefs.end();
+    if (countOk && leadOk) {
+        nvsSessionCount = count;
+        nvsLeadUid = leadUid;
+        nvsSessionKnown = true;
+    } else {
+        nvsSessionKnown = false; // Paksa tulis ulang pada simpan berikutnya.
+        Serial.println("[SESSION] Gagal menulis penanda sesi ke NVS");
+    }
+}
+
 // Simpan sesi cepat tanpa membaca ulang seluruh JSON (anti-lag)
 // Simpan status sesi dan antrean ke kartu SD.
+// Bila gagal (SD sibuk/memori habis), loop() mengulang lewat sessionSavePending.
 void saveSessionToSD() {
+    // Selama kunci pemulihan, isi RAM belum lengkap: jangan timpa session.json maupun NVS.
+    if (sessionRecoveryLock) return;
+    // NVS dulu: tetap tercatat walau SD tidak ada atau gagal ditulis.
+    writeNvsSessionMarker((uint8_t)max(0, (int)safetyQueue.topIndex + 1),
+        safetyQueue.topIndex >= 0 ? normalizeRfidUid(safetyQueue.workers[0].uid) : String());
     if (!sdCardMounted || sdMutex == NULL) return;
+    bool saved = false;
     if (takeSd(pdMS_TO_TICKS(150)) == pdTRUE) {
         const char *active = "/session.json";
         const char *temporary = "/session.json.tmp";
@@ -3872,17 +3993,27 @@ void saveSessionToSD() {
                     sessionFile.close();
 
                     bool valid = (expected > 0 && written == expected);
-                    if (valid) commitSdFile(active, temporary, backup);
+                    if (valid) saved = commitSdFile(active, temporary, backup);
                 }
             }
         }
         digitalWrite(SD_CS_PIN, HIGH);
         giveSd();
     }
+    if (!saved && !sessionSavePending) {
+        Serial.printf("[SESSION] Sesi TIDAK tersimpan personel=%d heap=%u; diulang tiap %lu ms\n",
+            (int)safetyQueue.topIndex + 1, (unsigned int)ESP.getFreeHeap(), SESSION_SAVE_RETRY_MS);
+    } else if (saved && sessionSavePending) {
+        Serial.printf("[SESSION] Sesi tersimpan ulang personel=%d\n", (int)safetyQueue.topIndex + 1);
+    }
+    sessionSavePending = !saved;
 }
 
 // Hapus berkas sesi tersimpan dari kartu SD.
 void clearSessionFromSD() {
+    if (sessionRecoveryLock) return;
+    writeNvsSessionMarker(0, String());
+    sessionSavePending = false; // Sesi lama ditutup; jangan tulis ulang lewat retry.
     if (!sdCardMounted || sdMutex == NULL) return;
     if (takeSd(pdMS_TO_TICKS(150)) == pdTRUE) {
         bool backupCleared = !SD.exists("/session.json.bak") || SD.remove("/session.json.bak");
@@ -4092,8 +4223,8 @@ bool pushQueue(String uid, String sid, String name, String role, uint8_t team) {
     return true;
 }
 
-// Hapus personel tertentu dari antrean LOTO.
-void removeQueueAt(int index) {
+// Geser antrean tanpa menyimpan. Pemanggil wajib rebuildCachedQueueString() lalu saveSessionToSD().
+void dropQueueEntryAt(int index) {
     if (index < 0 || index > safetyQueue.topIndex) return;
     for (int i = index; i < safetyQueue.topIndex; i++) {
         safetyQueue.workers[i] = safetyQueue.workers[i + 1];
@@ -4105,7 +4236,12 @@ void removeQueueAt(int index) {
     safetyQueue.workers[safetyQueue.topIndex].bleBindSince = 0;
     safetyQueue.workers[safetyQueue.topIndex].team = 0;
     safetyQueue.topIndex--;
+}
 
+// Hapus personel tertentu dari antrean LOTO.
+void removeQueueAt(int index) {
+    if (index < 0 || index > safetyQueue.topIndex) return;
+    dropQueueEntryAt(index);
     rebuildCachedQueueString();
     saveSessionToSD();
     forceFullRedraw = true;
@@ -5158,6 +5294,177 @@ void logAuditAsync(String event, String uid) {
     auditHead = (auditHead + 1) % AUDIT_RING_SIZE; auditCount++;
 }
 
+// Akhiri pekerjaan activeTeam setelah mekaniknya habis. Pengawas pekerjaan terakhir di unit
+// masuk ke otorisasi akhir (relay dibuka setelah LANJUT); selain itu pekerjaan ditutup tanpa relay.
+void completeTeamSupervisorExit(int lead, const String &uid, const WorkerInfo &card, const char *statusOverride) {
+    if (safetyQueue.topIndex == 0) {
+        // Pengawas pekerjaan terakhir di unit: otorisasi akhir sebelum relay dibuka.
+        buzzSuccess();
+        logAuditAsync("SUPERVISOR_LOG_OUT", uid);
+        displayCardNotification(card.uid, card.name, "PENGAWAS",
+            statusOverride ? String(statusOverride) : String("PENGAWAS KELUAR"), true);
+        supervisorUID = card.uid;
+        supervisorName = card.name;
+        supervisorRole = card.role;
+        lastScannedSID = card.sid;
+        selectedFooterAction = 1;
+        currentState = STATE_SPV_OUT_CONFIRM;
+        return;
+    }
+    // Pekerjaan lain masih di dalam: tutup pekerjaan ini tanpa membuka relay. SUPERVISOR_LOG_OUT
+    // menutup sesi backend, jadi pengawas ini dicatat sebagai pengawas tambahan.
+    WorkerInfo leavingUser = safetyQueue.workers[lead];
+    removeQueueAt(lead);
+    syncMainSupervisor();
+    buzzSuccess();
+    logAuditAsync("SUPERVISOR_EXTRA_LOG_OUT", uid);
+    logAuditAsync("TEAM_CLOSED", uid);
+    displayCardNotification(uid, leavingUser.name, "PENGAWAS",
+        statusOverride ? String(statusOverride) : String("PEKERJAAN SELESAI"), true);
+    // Masih >1 pekerjaan: DAFTAR PEKERJAAN; tinggal satu: langsung daftar personelnya.
+    openSessionHome();
+}
+
+// Reset paksa disetujui: keluarkan semua personel pekerjaan activeTeam selain pengawasnya.
+// Bila takeover, pengawas pekerjaan itu (kartunya tidak ada) diganti pengawas lain yang menyetujui.
+// Relay tidak dibuka di sini; tetap lewat konfirmasi akhir pengawas (LANJUT).
+void approveForcedExit(const String &uid, const WorkerInfo &card, bool takeover) {
+    forceExitArmed = false;
+    ensureActiveTeam();
+    uint8_t team = activeTeam;
+    if (teamLeadIndex(team) < 0) {
+        buzzFailed();
+        return;
+    }
+    logAuditAsync("FORCE_EXIT_APPROVED", uid);
+    // Keluarkan semua sekaligus lalu simpan sekali di bawah; simpan per orang membuat 50 personel
+    // menahan layar beberapa detik. Bila daya putus di tengah, sesi lama tetap utuh (sisi aman).
+    int forcedCount = 0;
+    for (int i = safetyQueue.topIndex; i >= 0; i--) {
+        if (safetyQueue.workers[i].team != team || i == teamLeadIndex(team)) continue;
+        logAuditAsync(isQueueSupervisor(i) ? "SUPERVISOR_FORCED_OUT" : "MECHANIC_FORCED_OUT",
+            safetyQueue.workers[i].uid);
+        dropQueueEntryAt(i);
+        forcedCount++;
+    }
+    if (forcedCount > 0) {
+        rebuildCachedQueueString();
+        forceFullRedraw = true;
+        needsRedraw = true;
+    }
+    int lead = teamLeadIndex(team);
+    WorkerInfo approver = card;
+    if (takeover) {
+        logAuditAsync("SUPERVISOR_FORCED_OUT", safetyQueue.workers[lead].uid);
+        logAuditAsync("SUPERVISOR_TAKEOVER", uid);
+        WorkerInfo &leadEntry = safetyQueue.workers[lead];
+        leadEntry = WorkerInfo();
+        leadEntry.uid = uid;
+        leadEntry.sid = card.sid;
+        leadEntry.name = card.name;
+        leadEntry.role = "PENGAWAS";
+        leadEntry.isSpv = true;
+        leadEntry.isRegistered = true;
+        leadEntry.team = team;
+        approver.role = "PENGAWAS";
+        rebuildCachedQueueString();
+    }
+    syncMainSupervisor();
+    saveSessionToSD();
+    Serial.printf("[LOTO] Reset paksa disetujui uid=%s pekerjaan=%u ambil_alih=%d personel_dikeluarkan=%d\n",
+        uid.c_str(), (unsigned int)team + 1, takeover ? 1 : 0, forcedCount);
+    String status = forcedCount > 0 ? String(forcedCount) + " PERSONEL DIRESET" : String("PENGAWAS DIAMBIL ALIH");
+    completeTeamSupervisorExit(lead, uid, approver, status.c_str());
+}
+
+// Masuk kunci pemulihan: NVS mencatat personel di unit tetapi SD tidak memulihkan semuanya.
+// Tombol dinonaktifkan dan relay tidak bisa dibuka; hanya kartu pengawas yang dapat membuka.
+void enterSessionRecoveryLock(const char *reason, uint8_t expected, uint8_t found) {
+    sessionRecoveryLock = true;
+    recoveryReason = reason;
+    recoveryExpectedCount = expected;
+    recoveryFoundCount = found;
+    forceExitArmed = false;
+    currentState = STATE_SESSION_LOCKED;
+    forceFullRedraw = true;
+    needsRedraw = true;
+    Serial.printf("[SESSION] KUNCI PEMULIHAN: %s tercatat=%u terbaca=%u\n",
+        reason, (unsigned int)expected, (unsigned int)found);
+    logAuditAsync("SESSION_RECOVERY_LOCKED", "SYSTEM");
+}
+
+// SD terbaca lagi saat terkunci: muat ulang sesi; kunci dibuka hanya bila datanya lengkap.
+void retryLockedSessionLoad() {
+    if (!sessionRecoveryLock || !sdCardMounted) return;
+    bool loaded = loadSessionFromSD();
+    uint8_t found = (uint8_t)max(0, (int)safetyQueue.topIndex + 1);
+    if (loaded && found >= recoveryExpectedCount) {
+        sessionRecoveryLock = false;
+        ensureActiveTeam();
+        Serial.printf("[SESSION] Sesi pulih setelah SD terbaca lagi personel=%u\n", (unsigned int)found);
+        logAuditAsync("SESSION_RECOVERED", "SYSTEM");
+        forceFullRedraw = true;
+        needsRedraw = true;
+        return;
+    }
+    // loadSessionFromSD() mungkin sudah mengganti state; kembalikan ke layar terkunci.
+    const char *reason = loaded ? "DATA SESI TIDAK LENGKAP" : "DATA SESI RUSAK / HILANG";
+    bool changed = currentState != STATE_SESSION_LOCKED || found != recoveryFoundCount ||
+        strcmp(reason, recoveryReason) != 0;
+    recoveryFoundCount = found;
+    recoveryReason = reason;
+    currentState = STATE_SESSION_LOCKED;
+    if (changed) {
+        forceFullRedraw = true;
+        needsRedraw = true;
+    }
+}
+
+// Simpan session.json lama sebagai bukti sebelum sesi berikutnya menimpanya.
+void preserveLostSessionFile() {
+    if (!sdCardMounted || sdMutex == NULL) return;
+    if (takeSd(pdMS_TO_TICKS(300)) != pdTRUE) return;
+    if (SD.exists("/session.json")) {
+        if (SD.exists("/session.lost")) SD.remove("/session.lost");
+        bool renamed = SD.rename("/session.json", "/session.lost");
+        Serial.printf("[SESSION] Salinan sesi lama ke /session.lost: %s\n", renamed ? "OK" : "GAGAL");
+    }
+    digitalWrite(SD_CS_PIN, HIGH);
+    giveSd();
+}
+
+// Pengawas membuka kunci pemulihan setelah memeriksa fisik unit.
+void overrideSessionRecovery(const String &uid, const WorkerInfo &card) {
+    Serial.printf("[SESSION] Kunci pemulihan dibuka pengawas uid=%s alasan=%s tercatat=%u terbaca=%u\n",
+        uid.c_str(), recoveryReason, (unsigned int)recoveryExpectedCount, (unsigned int)recoveryFoundCount);
+    preserveLostSessionFile();
+    sessionRecoveryLock = false;
+    logAuditAsync("SESSION_RECOVERY_OVERRIDE", uid);
+    if (safetyQueue.topIndex >= 0) {
+        // Sebagian personel terbaca: sesi dilanjutkan dan mereka tetap wajib tapping keluar.
+        isSessionActive = true;
+        if (sessionStartTime == 0) sessionStartTime = millis();
+        ensureActiveTeam();
+        syncMainSupervisor();
+        rebuildCachedQueueString();
+        selectedMenuIndex = 0;
+        currentState = STATE_MENU;
+    } else {
+        supervisorUID = ""; supervisorName = ""; supervisorRole = "";
+        isSessionActive = false;
+        sessionStartTime = 0;
+        targetMekanikCount = 0;
+        resetTeams();
+        selectedFooterAction = 1;
+        currentState = STATE_WELCOME;
+    }
+    saveSessionToSD();
+    buzzSuccess();
+    displayCardNotification(card.uid, card.name, "PENGAWAS", "KUNCI SESI DIBUKA", true);
+    forceFullRedraw = true;
+    needsRedraw = true;
+}
+
 // Proses hasil tap sesuai state dan hak personel.
 void processRfidLogic(String uid) {
     uid = normalizeRfidUid(uid);
@@ -5167,7 +5474,8 @@ void processRfidLogic(String uid) {
     SystemState operationalState = currentState;
     // Pengawas & mekanik hanya bisa tap di layar tapping masuk/keluar. Refueling bisa di semua layar.
     bool lotoTapScreen = operationalState == STATE_WAIT_SPV_IN || operationalState == STATE_MEKANIK_IN ||
-        operationalState == STATE_MEKANIK_OUT || operationalState == STATE_WAIT_SPV_OUT;
+        operationalState == STATE_MEKANIK_OUT || operationalState == STATE_WAIT_SPV_OUT ||
+        operationalState == STATE_SESSION_LOCKED;
     stateBeforeNotification = operationalState;
     
     // Verifikasi kartu existing ke backend online atau ke SD saat offline.
@@ -5222,6 +5530,17 @@ void processRfidLogic(String uid) {
         }
     }
 
+    // Kunci pemulihan: kartu pengawas utama dikenali dari UID di NVS walau SD dan server tidak ada.
+    if (operationalState == STATE_SESSION_LOCKED && !card.isRegistered &&
+            nvsLeadUid.length() > 0 && uidMatches(nvsLeadUid, uid)) {
+        card.uid = uid;
+        if (card.name.length() == 0 || card.name.equalsIgnoreCase("UNKNOWN")) card.name = "PENGAWAS SESI";
+        card.role = "PENGAWAS";
+        card.isSpv = true;
+        card.isRegistered = true;
+        card.lookupUnavailable = false;
+    }
+
     if (!card.isRegistered && card.lookupUnavailable) {
         if (!lotoTapScreen) {
             lastScannedUID = previousScannedUID;
@@ -5271,7 +5590,19 @@ void processRfidLogic(String uid) {
         operationalState = STATE_WAIT_SPV_OUT;
     }
 
+    // Kartu pengawas terdaftar (PENGAWAS/SUPERVISOR/SPV/K3) untuk override yang butuh otorisasi.
+    bool supervisorCard = card.isRegistered && (card.isSpv || checkIsSupervisorRole(card.role));
+
     switch (operationalState) {
+        case STATE_SESSION_LOCKED:
+            if (supervisorCard) {
+                overrideSessionRecovery(uid, card);
+            } else {
+                buzzFailed();
+                displayErrorCardPopup(uid, "BUKAN PENGAWAS", card.name, card.role, card.sid, "TAP KARTU PENGAWAS");
+            }
+            break;
+
         case STATE_WAIT_SPV_IN:
             if (card.isSpv || checkIsSupervisorRole(card.role)) {
                 // Setiap pengawas yang tap masuk membuka tim baru. Hanya pengawas pertama di
@@ -5286,9 +5617,16 @@ void processRfidLogic(String uid) {
                 activeTeam = (uint8_t)team;
                 syncMainSupervisor();
                 buzzSuccess();
-                logAuditAsync(firstSupervisor ? "SUPERVISOR_LOCK_IN" : "SUPERVISOR_EXTRA_LOCK_IN", uid);
+                if (firstSupervisor) {
+                    // Kawat sling sudah dipasang saat hitung mundur sebelum layar tap ini.
+                    logAuditAsync("SUPERVISOR_LOCK_IN", uid);
+                } else {
+                    logAuditAsync("SUPERVISOR_EXTRA_LOCK_IN", uid);
+                }
                 selectedFooterAction = 1;
                 currentState = STATE_SUPERVISOR_VALID;
+                forceFullRedraw = true;
+                needsRedraw = true;
             } else {
                 buzzFailed();
                 displayErrorCardPopup(uid, "BUKAN PENGAWAS", card.name, card.role, card.sid, "TEMPELKAN KARTU PENGAWAS");
@@ -5320,6 +5658,11 @@ void processRfidLogic(String uid) {
             break;
 
         case STATE_MEKANIK_OUT: {
+            if (forceExitArmed && workerIdx == -1 && supervisorCard) {
+                // Kartu pengawas pekerjaan ini tidak ada: pengawas lain menyetujui dan mengambil alih.
+                approveForcedExit(uid, card, true);
+                break;
+            }
             if (workerIdx == -1) {
                 buzzFailed();
                 displayErrorCardPopup(uid, "TIDAK DITEMUKAN", card.name, card.role, card.sid, "PERSONEL BELUM MASUK UNIT");
@@ -5335,6 +5678,10 @@ void processRfidLogic(String uid) {
                 break;
             }
             int othersInTeam = countTeamMembers(team) - 1;
+            if (forceExitArmed && workerIdx == teamLeadIndex(team)) {
+                approveForcedExit(uid, card, false);
+                break;
+            }
             if (workerIdx == teamLeadIndex(team)) {
                 // Pengawas yang sendirian sudah dialihkan ke WAIT_SPV_OUT sebelum switch.
                 buzzFailed();
@@ -5363,6 +5710,11 @@ void processRfidLogic(String uid) {
         case STATE_WAIT_SPV_OUT: {
             ensureActiveTeam();
             int lead = teamLeadIndex(activeTeam);
+            if (forceExitArmed && lead >= 0 && workerIdx == -1 && supervisorCard) {
+                // Kartu pengawas pekerjaan ini hilang/terbawa: pengawas lain mengambil alih otorisasi akhir.
+                approveForcedExit(uid, card, true);
+                break;
+            }
             if (lead < 0 || !uidMatches(safetyQueue.workers[lead].uid, uid)) {
                 buzzFailed();
                 displayErrorCardPopup(uid, "BUKAN PENGAWAS", card.name, card.role, card.sid,
@@ -5375,30 +5727,7 @@ void processRfidLogic(String uid) {
                     "MASIH " + String(countTeamMembers(activeTeam) - 1) + " MEKANIK DI DALAM");
                 break;
             }
-            if (safetyQueue.topIndex == 0) {
-                // Pengawas pekerjaan terakhir di unit: otorisasi akhir sebelum relay dibuka.
-                buzzSuccess();
-                logAuditAsync("SUPERVISOR_LOG_OUT", uid);
-                displayCardNotification(card.uid, card.name, "PENGAWAS", "PENGAWAS KELUAR", true);
-                supervisorUID = card.uid;
-                supervisorName = card.name;
-                supervisorRole = card.role;
-                lastScannedSID = card.sid;
-                selectedFooterAction = 1;
-                currentState = STATE_SPV_OUT_CONFIRM;
-                break;
-            }
-            // Pekerjaan lain masih di dalam: tutup pekerjaan ini tanpa membuka relay. SUPERVISOR_LOG_OUT
-            // menutup sesi backend, jadi pengawas ini dicatat sebagai pengawas tambahan.
-            WorkerInfo leavingUser = safetyQueue.workers[lead];
-            removeQueueAt(lead);
-            syncMainSupervisor();
-            buzzSuccess();
-            logAuditAsync("SUPERVISOR_EXTRA_LOG_OUT", uid);
-            logAuditAsync("TEAM_CLOSED", uid);
-            displayCardNotification(uid, leavingUser.name, "PENGAWAS", "PEKERJAAN SELESAI", true);
-            // Masih >1 pekerjaan: DAFTAR PEKERJAAN; tinggal satu: langsung daftar personelnya.
-            openSessionHome();
+            completeTeamSupervisorExit(lead, uid, card, nullptr);
             break;
         }
 
@@ -5563,6 +5892,24 @@ void resetTeams() {
     isAddingTeam = false;
 }
 
+// Buka relay pemasangan (hitung mundur 10 detik) untuk memasang kawat sling.
+// Dipanggil saat LANJUT ditekan pada unit kosong, sebelum pengawas pertama tapping masuk.
+void openInstallRelay() {
+    relayOpen = true;
+    saveSessionToSD();
+    delay(50);
+    relayPulseActive = true;
+    digitalWrite(PIN_RELAY, HIGH);
+
+    runRelayCountdown(false);
+
+    digitalWrite(PIN_RELAY, LOW);
+    relayOpen = false;
+    delay(500);
+    relayPulseActive = false;
+    clearRfidBuffer();
+}
+
 // Relay awal hanya untuk unit kosong. Personel yang masih tercatat (mis. sesi
 // dipulihkan dari SD) wajib tapping keluar dulu; layar kembali ke menu sesi.
 bool refuseRelayWhilePersonnelInside() {
@@ -5714,26 +6061,13 @@ void executeFooterChoice() {
             if (refuseRelayWhilePersonnelInside()) return;
             buzzSuccess();
             selectedFooterAction = 1;
-            relayOpen = true;
-            saveSessionToSD();
-            delay(50);
-            relayPulseActive = true;
-            digitalWrite(PIN_RELAY, HIGH);
             logAuditAsync("OFFLINE_MODE_START", "---");
             sessionStartBackState = STATE_SERVER_OFFLINE;
 
-            tft.fillRect(0, 270, 480, 50, ELOTO_BG);
-            tft.drawFastHLine(0, 270, 480, ELOTO_DARK_RED);
-
             isSessionActive = true;
             sessionStartTime = millis();
-
-            runRelayCountdown(false);
-            digitalWrite(PIN_RELAY, LOW);
-            relayOpen = false;
-            delay(500);
-            relayPulseActive = false;
-            clearRfidBuffer();
+            // Hitung mundur pemasangan kawat sling dulu, baru pengawas tapping masuk.
+            openInstallRelay();
 
             isAddingFromMenu = false;
             workerListFromMenu = false;
@@ -5754,23 +6088,13 @@ void executeFooterChoice() {
         } else {
             if (refuseRelayWhilePersonnelInside()) return;
             buzzSuccess();
-            relayOpen = true;
-            saveSessionToSD();
-            delay(50);
-            relayPulseActive = true;
-            digitalWrite(PIN_RELAY, HIGH);
             logAuditAsync("LOCK_INITIALIZED", "---");
             sessionStartBackState = STATE_SYSTEM_READY;
 
             isSessionActive = true;
             sessionStartTime = millis();
-
-            runRelayCountdown(false);
-            digitalWrite(PIN_RELAY, LOW);
-            relayOpen = false;
-            delay(500);
-            relayPulseActive = false;
-            clearRfidBuffer();
+            // Hitung mundur pemasangan kawat sling dulu, baru pengawas tapping masuk.
+            openInstallRelay();
 
             isAddingFromMenu = false;
             workerListFromMenu = false;
@@ -5917,6 +6241,8 @@ void executeFooterChoice() {
 // Jalankan aksi tombol singkat atau tekan lama.
 void executeSystemAction(uint8_t activeKey, bool isHoldAction) {
     if (activeKey == KEY_NONE) return;
+    // Kunci pemulihan: semua tombol nonaktif, hanya kartu pengawas yang dapat membuka.
+    if (currentState == STATE_SESSION_LOCKED) return;
     if (currentState == STATE_GEOFENCE) {
         if (!isHoldAction && (activeKey == KEY_4 || activeKey == KEY_5)) {
             currentState = STATE_MENU; forceFullRedraw = true; needsRedraw = true;
@@ -5931,22 +6257,42 @@ void executeSystemAction(uint8_t activeKey, bool isHoldAction) {
                 logAuditAsync("ENTER_REGISTER_MODE", "ADMIN");
             } 
             else if (activeKey == KEY_4) {
-                buzzSuccess(); clearSessionFromSD();
-                supervisorUID = ""; supervisorName = ""; supervisorRole = "";
-                // Reset admin juga menutup pengisian BBM yang masih aktif di dashboard.
-                if (activeFuelmanUID.length() > 0) logAuditAsync("REFUEL_END", activeFuelmanUID);
-                activeFuelmanUID = ""; activeFuelmanName = ""; activeFuelmanSinceKnown = false;
-                saveRefuelState();
-                safetyQueue.topIndex = -1; targetMekanikCount = 0; workerListFromMenu = false; currentState = STATE_BOOT_IP;
-                resetTeams();
-                isSessionActive = false; sessionStartTime = 0;
-                logAuditAsync("HARDWARE_HARD_RESET", "ADMIN");
+                // Reset admin hanya untuk unit kosong. Sesi berisi personel ditangani reset paksa
+                // dan kunci pemulihan (keduanya butuh kartu pengawas).
+                if (safetyQueue.topIndex >= 0 || sessionRecoveryLock) {
+                    buzzFailed();
+                    logAuditAsync("HARD_RESET_REFUSED_PERSONNEL_INSIDE", "ADMIN");
+                } else {
+                    buzzSuccess(); clearSessionFromSD();
+                    supervisorUID = ""; supervisorName = ""; supervisorRole = "";
+                    // Reset admin juga menutup pengisian BBM yang masih aktif di dashboard.
+                    if (activeFuelmanUID.length() > 0) logAuditAsync("REFUEL_END", activeFuelmanUID);
+                    activeFuelmanUID = ""; activeFuelmanName = ""; activeFuelmanSinceKnown = false;
+                    saveRefuelState();
+                    safetyQueue.topIndex = -1; targetMekanikCount = 0; workerListFromMenu = false; currentState = STATE_BOOT_IP;
+                    resetTeams();
+                    isSessionActive = false; sessionStartTime = 0;
+                    logAuditAsync("HARDWARE_HARD_RESET", "ADMIN");
+                }
             }
         }
         else if (currentState == STATE_REGISTER_RFID && activeKey == KEY_5) {
             buzzSuccess(); currentState = STATE_WELCOME;
-            regHasCard = false;  
+            regHasCard = false;
             logAuditAsync("EXIT_REGISTER_MODE", "ADMIN");
+        }
+        else if (activeKey == KEY_5 && !forceExitArmed &&
+                 (currentState == STATE_MEKANIK_OUT || currentState == STATE_WAIT_SPV_OUT)) {
+            ensureActiveTeam();
+            int lead = teamLeadIndex(activeTeam);
+            if (lead >= 0 && (currentState == STATE_WAIT_SPV_OUT || countTeamMembers(activeTeam) > 1)) {
+                // Siapkan reset paksa; baru dieksekusi setelah kartu pengawas di-tap.
+                buzzSuccess();
+                forceExitArmed = true;
+                forceExitArmedAt = millis();
+                forceExitArmedState = currentState;
+                logAuditAsync("FORCE_EXIT_ARMED", safetyQueue.workers[lead].uid);
+            }
         }
         forceFullRedraw = true;
         needsRedraw = true; clearRfidBuffer(); return;
@@ -6000,7 +6346,13 @@ void executeSystemAction(uint8_t activeKey, bool isHoldAction) {
     else if (currentState == STATE_MEKANIK_OUT) {
         if (activeKey == KEY_5 || activeKey == KEY_4) {
             buzzTick();
-            currentState = STATE_MENU; 
+            if (forceExitArmed) {
+                // BATAL reset paksa; tetap di layar tapping keluar.
+                forceExitArmed = false;
+                logAuditAsync("FORCE_EXIT_CANCELLED", supervisorUID);
+            } else {
+                currentState = STATE_MENU;
+            }
             forceFullRedraw = true;
             needsRedraw = true;
             return;
@@ -6009,7 +6361,13 @@ void executeSystemAction(uint8_t activeKey, bool isHoldAction) {
     else if (currentState == STATE_WAIT_SPV_OUT) {
         if (activeKey == KEY_5 || activeKey == KEY_4) {
             buzzTick();
-            currentState = STATE_MENU; 
+            if (forceExitArmed) {
+                // BATAL reset paksa; tetap di layar tapping keluar.
+                forceExitArmed = false;
+                logAuditAsync("FORCE_EXIT_CANCELLED", supervisorUID);
+            } else {
+                currentState = STATE_MENU;
+            }
             forceFullRedraw = true;
             needsRedraw = true;
             return;
@@ -6360,7 +6718,7 @@ void drawScreen() {
         setStoryFont(9);
         tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
         tft.setTextDatum(MC_DATUM);
-        tft.drawString("Tekan LANJUT untuk memulai", 240, 220);
+        tft.drawString("Tekan LANJUT, lalu tap kartu pengawas", 240, 220);
         drawTftFooter("KEMBALI", "LANJUT");
     } 
     else if (currentState == STATE_COUNTDOWN) {
@@ -6626,6 +6984,59 @@ void drawScreen() {
         drawHintBox("PILIH PEKERJAAN UNTUK LIHAT PERSONEL");
         drawTftFooter("KEMBALI", "PILIH");
     }
+    else if (currentState == STATE_MEKANIK_OUT && forceExitArmed) {
+        ensureActiveTeam();
+        tft.setTextDatum(MC_DATUM);
+        setStoryFont(12);
+        tft.setTextColor(TFT_RED, TFT_BLACK);
+        tft.drawString("RESET PAKSA KELUAR", 240, 72);
+        if (activeTeamCount() > 1) {
+            drawTextFit(jobLabel(activeTeam), 240, 98, 440, ELOTO_MUTED, TFT_BLACK, 9);
+        }
+        drawRfidIcon(240, 140, TFT_RED);
+        drawTextFit("MASIH " + String(max(0, countTeamMembers(activeTeam) - 1)) + " PERSONEL TERCATAT",
+            240, 182, 440, TFT_WHITE, TFT_BLACK, 12);
+        setStoryFont(9);
+        tft.setTextColor(TFT_RED, TFT_BLACK);
+        tft.drawString("PASTIKAN SEMUA SUDAH DI LUAR UNIT", 240, 210);
+        drawTextFit("TAP KARTU PENGAWAS - BATAL 30 DTK", 240, 236, 440, TFT_LIGHTGREY, TFT_BLACK, 9);
+        drawTftFooterSingle("BATAL");
+    }
+    else if (currentState == STATE_WAIT_SPV_OUT && forceExitArmed) {
+        ensureActiveTeam();
+        int lead = teamLeadIndex(activeTeam);
+        tft.setTextDatum(MC_DATUM);
+        setStoryFont(12);
+        tft.setTextColor(TFT_RED, TFT_BLACK);
+        tft.drawString("AMBIL ALIH PENGAWAS", 240, 72);
+        if (activeTeamCount() > 1) {
+            drawTextFit(jobLabel(activeTeam), 240, 98, 440, ELOTO_MUTED, TFT_BLACK, 9);
+        }
+        drawRfidIcon(240, 140, TFT_RED);
+        drawTextFit("PENGAWAS: " + (lead >= 0 ? safetyQueue.workers[lead].name : String("-")),
+            240, 182, 440, TFT_WHITE, TFT_BLACK, 12);
+        setStoryFont(9);
+        tft.setTextColor(TFT_RED, TFT_BLACK);
+        tft.drawString("HANYA BILA KARTU PENGAWAS TIDAK ADA", 240, 210);
+        drawTextFit("TAP KARTU PENGAWAS LAIN - BATAL 30 DTK", 240, 236, 440, TFT_LIGHTGREY, TFT_BLACK, 9);
+        drawTftFooterSingle("BATAL");
+    }
+    else if (currentState == STATE_SESSION_LOCKED) {
+        tft.setTextDatum(MC_DATUM);
+        setStoryFont(12);
+        tft.setTextColor(TFT_RED, TFT_BLACK);
+        tft.drawString("SESI TIDAK DAPAT DIPULIHKAN", 240, 72);
+        drawTextFit(String(recoveryReason), 240, 102, 440, TFT_RED, TFT_BLACK, 9);
+        drawTextFit("TERCATAT " + String(recoveryExpectedCount) + " PERSONEL, TERBACA " +
+            String(recoveryFoundCount), 240, 140, 440, TFT_WHITE, TFT_BLACK, 12);
+        setStoryFont(9);
+        tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+        tft.drawString("RELAY DIKUNCI. PERIKSA FISIK UNIT,", 240, 182);
+        tft.drawString("PASTIKAN TIDAK ADA ORANG DI DALAM,", 240, 206);
+        tft.setTextColor(TFT_RED, TFT_BLACK);
+        tft.drawString("LALU TAP KARTU PENGAWAS", 240, 232);
+        drawTftFooterSingle("");
+    }
     else if (currentState == STATE_MEKANIK_OUT) {
         ensureActiveTeam();
         tft.setTextDatum(MC_DATUM);
@@ -6874,7 +7285,7 @@ void setup() {
     photoSyncMutex = xSemaphoreCreateMutex();
     gpsMutex = xSemaphoreCreateMutex();
     networkIoMutex = xSemaphoreCreateMutex();
-    networkQueue = xQueueCreate(20, sizeof(NetworkJob));
+    networkQueue = xQueueCreate(NETWORK_QUEUE_DEPTH, sizeof(NetworkJob));
     if (!spiBusMutex || !sdMutex || !gpsMutex || !networkIoMutex || !networkQueue) {
         while (true) delay(1000);
     }
@@ -6957,7 +7368,20 @@ void setup() {
     logAuditAsync("SYS_INIT", "SYSTEM");
     clearMainScreenArea();
     
-    if (sdCardMounted && loadSessionFromSD()) {
+    readNvsSessionMarker();
+    bool sessionRestored = sdCardMounted && loadSessionFromSD();
+    uint8_t restoredCount = sessionRestored ? (uint8_t)max(0, (int)safetyQueue.topIndex + 1) : 0;
+    Serial.printf("[SESSION] Boot: NVS tercatat=%u SD terbaca=%u sd_ok=%d\n",
+        (unsigned int)nvsSessionCount, (unsigned int)restoredCount, sdCardMounted ? 1 : 0);
+    if (nvsSessionCount > 0 && restoredCount < nvsSessionCount) {
+        // Fail-safe: personel tercatat di unit tetapi SD tidak memulihkan semuanya.
+        // Jangan mulai sesi baru (relay bisa terbuka saat orang masih di dalam).
+        WiFi.setAutoReconnect(true);
+        tryConnectBestWifi();
+        enterSessionRecoveryLock(!sdCardMounted ? "KARTU SD TIDAK TERBACA" :
+            (sessionRestored ? "DATA SESI TIDAK LENGKAP" : "DATA SESI RUSAK / HILANG"),
+            nvsSessionCount, restoredCount);
+    } else if (sessionRestored) {
         buzzSuccess();
         tryConnectBestWifi();
     } else {
@@ -7083,6 +7507,29 @@ void loop() {
         needsRedraw = true;
     }
 
+    // Reset paksa batal bila waktu habis atau layar sudah berpindah.
+    if (forceExitArmed && (currentState != forceExitArmedState ||
+            millis() - forceExitArmedAt >= FORCE_EXIT_TIMEOUT_MS)) {
+        forceExitArmed = false;
+        if (currentState == forceExitArmedState) logAuditAsync("FORCE_EXIT_TIMEOUT", supervisorUID);
+        forceFullRedraw = true;
+        needsRedraw = true;
+    }
+
+    // Terkunci padahal SD terpasang (mis. SD sibuk saat boot): coba muat ulang sesi berkala.
+    static unsigned long lastRecoveryRetry = 0;
+    if (sessionRecoveryLock && sdCardMounted && millis() - lastRecoveryRetry >= 10000) {
+        lastRecoveryRetry = millis();
+        retryLockedSessionLoad();
+    }
+
+    // Ulangi simpan sesi yang gagal (SD sibuk / memori habis).
+    static unsigned long lastSessionSaveRetry = 0;
+    if (sessionSavePending && sdCardMounted && millis() - lastSessionSaveRetry >= SESSION_SAVE_RETRY_MS) {
+        lastSessionSaveRetry = millis();
+        saveSessionToSD();
+    }
+
     static unsigned long lastSdRecheck = 0;
     if (!sdCardMounted && millis() - lastSdRecheck > 30000) {
         lastSdRecheck = millis();
@@ -7098,6 +7545,7 @@ void loop() {
         if (mounted) {
             loadUsersToRAM();
             buzzSuccess();
+            retryLockedSessionLoad();
         }
     }
     
@@ -7157,9 +7605,11 @@ void loop() {
     uint8_t currentDebouncedKey = getDebouncedKey();
     
     bool hasLongPress = (
-        (currentState == STATE_BOOT_IP || currentState == STATE_IDLE) && 
+        (currentState == STATE_BOOT_IP || currentState == STATE_IDLE) &&
         (currentDebouncedKey == KEY_4 || currentDebouncedKey == KEY_5)
-    ) || (currentState == STATE_REGISTER_RFID && currentDebouncedKey == KEY_5);
+    ) || (currentState == STATE_REGISTER_RFID && currentDebouncedKey == KEY_5)
+      || ((currentState == STATE_MEKANIK_OUT || currentState == STATE_WAIT_SPV_OUT) &&
+          currentDebouncedKey == KEY_5);
 
     if (currentDebouncedKey != KEY_NONE) {
         if (activeKeyRegistered == KEY_NONE) {
@@ -7263,5 +7713,8 @@ void getLcdText(String &lcd0, String &lcd1) {
     } else if (currentState == STATE_UNLOCKING) {
         lcd0 = "MEMBUKA GEMBOK...";
         lcd1 = "LEPASKAN TALI SLING LOTO";
+    } else if (currentState == STATE_SESSION_LOCKED) {
+        lcd0 = "SESI TERKUNCI";
+        lcd1 = "TAP KARTU PENGAWAS";
     }   
 }

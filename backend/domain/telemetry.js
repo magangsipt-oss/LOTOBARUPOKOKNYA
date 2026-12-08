@@ -2,7 +2,15 @@ const aliases = { IDLE_READY: 'STATE_IDLE', IDLE: 'STATE_IDLE', WAIT_SPV: 'STATE
 export const TELEMETRY_ONLINE_WINDOW_SECONDS = 90;
 export const normalizeState = state => aliases[state] || (state.startsWith('STATE_') ? state : `STATE_${state}`);
 const normalizedEvent = event => String(event || '').trim().toUpperCase();
-export const eventType = event => ['SUPERVISOR_LOCK_IN', 'SUPERVISOR_EXTRA_LOCK_IN', 'MECHANIC_LOG_IN', 'REFUEL_START'].includes(normalizedEvent(event)) ? 'IN' : ['SUPERVISOR_LOG_OUT', 'SUPERVISOR_EXTRA_LOG_OUT', 'MECHANIC_LOG_OUT', 'REFUEL_END'].includes(normalizedEvent(event)) ? 'OUT' : 'CHECK';
+// Batas firmware ELOTO_FIXED.ino: MAX_WORKERS personel di satu unit untuk semua pekerjaan,
+// dan GEO_MAX_TAGS = MAX_WORKERS + 14 iTag (iTag personel plus iTag asing di sekitar).
+export const FIRMWARE_MAX_WORKERS = 50;
+export const FIRMWARE_MAX_BLE_TAGS = FIRMWARE_MAX_WORKERS + 14;
+// Reset paksa: personel yang dikeluarkan pengawas tercatat keluar; pengawas yang mengambil alih
+// pekerjaan tercatat masuk, lalu keluar lewat SUPERVISOR_LOG_OUT / SUPERVISOR_EXTRA_LOG_OUT.
+export const TAP_IN_EVENTS = Object.freeze(['SUPERVISOR_LOCK_IN', 'SUPERVISOR_EXTRA_LOCK_IN', 'MECHANIC_LOG_IN', 'REFUEL_START', 'SUPERVISOR_TAKEOVER']);
+export const TAP_OUT_EVENTS = Object.freeze(['SUPERVISOR_LOG_OUT', 'SUPERVISOR_EXTRA_LOG_OUT', 'MECHANIC_LOG_OUT', 'REFUEL_END', 'MECHANIC_FORCED_OUT', 'SUPERVISOR_FORCED_OUT']);
+export const eventType = event => TAP_IN_EVENTS.includes(normalizedEvent(event)) ? 'IN' : TAP_OUT_EVENTS.includes(normalizedEvent(event)) ? 'OUT' : 'CHECK';
 export const isTap = event => eventType(event) !== 'CHECK';
 // Event offline membawa waktu kejadian asli dari box (epoch detik UTC). Nilai yang tidak
 // wajar diabaikan, sehingga record tetap tersimpan dengan waktu terima server seperti dulu.
@@ -29,9 +37,8 @@ export function validateTelemetry(body) {
   for (const key of ['gps_fix','relay_open','is_online','replay','sd_card_ok','sd_sync_ok','ble_scan_ok','session_active','refuel_toggle']) if (body[key] != null && ![true,false,0,1].includes(body[key])) invalid(`Invalid ${key}`);
   for (const key of ['sd_user_count','ble_tag_count','mechanics_tapped']) if (body[key] != null && (!Number.isSafeInteger(body[key]) || body[key] < 0)) invalid(`Invalid ${key}`);
   if (body.session_elapsed_ms != null && (!Number.isSafeInteger(body.session_elapsed_ms) || body.session_elapsed_ms < 0)) invalid('Invalid session_elapsed_ms');
-  if (body.ble_tag_count > 20) invalid('Invalid ble_tag_count');
-  // Firmware menampung MAX_WORKERS = 20 personel untuk semua pekerjaan di satu unit.
-  if (body.mechanics_tapped > 20) invalid('Invalid mechanics_tapped');
+  if (body.ble_tag_count > FIRMWARE_MAX_BLE_TAGS) invalid('Invalid ble_tag_count');
+  if (body.mechanics_tapped > FIRMWARE_MAX_WORKERS) invalid('Invalid mechanics_tapped');
   if (body.gps_fix && (body.lat == null || body.lng == null)) invalid('GPS fix requires lat and lng');
   if (body.queue != null && (!Array.isArray(body.queue) || body.queue.length > 100 || body.queue.some(x => !x || typeof x.uid !== 'string' || x.uid.length > 50 || typeof x.name !== 'string' || x.name.length > 100 || typeof x.role !== 'string' || x.role.length > 50))) invalid('Invalid queue');
   if (body.uptime_ms != null && (!Number.isSafeInteger(body.uptime_ms) || body.uptime_ms < 0)) invalid('Invalid uptime');

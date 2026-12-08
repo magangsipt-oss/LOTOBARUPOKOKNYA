@@ -51,6 +51,27 @@ test('history keeps separate closed sessions and separate boxes apart', () => {
   assert.deepEqual(sessions.map(session => session.id_box).sort(), ['BOX-1', 'BOX-1', 'BOX-2']);
 });
 
+test('forced exit marks reset personnel out and the takeover supervisor in then out', () => {
+  const sessions = build([
+    row(1, 7, 'SPV-1', 'SUPERVISOR_LOCK_IN', 'IN', 0),
+    row(2, 7, 'MECH-1', 'MECHANIC_LOG_IN', 'IN', 1),
+    row(3, 7, 'MECH-2', 'MECHANIC_LOG_IN', 'IN', 2),
+    row(4, 7, 'MECH-2', 'MECHANIC_FORCED_OUT', 'OUT', 3),
+    row(5, 7, 'MECH-1', 'MECHANIC_FORCED_OUT', 'OUT', 3),
+    row(6, 7, 'SPV-1', 'SUPERVISOR_FORCED_OUT', 'OUT', 3),
+    row(7, 7, 'SPV-2', 'SUPERVISOR_TAKEOVER', 'IN', 3),
+    row(8, 7, 'SPV-2', 'SUPERVISOR_LOG_OUT', 'OUT', 4)
+  ]);
+  assert.equal(sessions.length, 1);
+  assert.equal(sessions[0].sessionEnd, '2026-10-04 01:00:04');
+  assert.deepEqual(sessions[0].participants.map(person => [person.uid, person.status]), [
+    ['SPV-1', 'KELUAR'],
+    ['MECH-1', 'KELUAR'],
+    ['MECH-2', 'KELUAR'],
+    ['SPV-2', 'KELUAR']
+  ]);
+});
+
 test('history excludes non-person system/admin rows and refueling events', () => {
   const sessions = build([
     row(1, 1, 'ADMIN', 'SUPERVISOR_LOCK_IN', 'IN', 0),

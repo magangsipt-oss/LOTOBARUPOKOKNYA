@@ -1,4 +1,5 @@
 import pool from '../config/database.js';
+import { FIRMWARE_MAX_WORKERS } from '../domain/telemetry.js';
 
 const fail = (message, status = 400) => { throw Object.assign(new Error(message), { status }); };
 const has = (body, key) => Object.prototype.hasOwnProperty.call(body, key);
@@ -28,7 +29,8 @@ function normalizeMac(value) {
 // Nomor BLE per personel dari box: slot = urutan tap, mac = iTag yang diikat saat tap.
 function parseSlots(value) {
   if (value === undefined || value === null) return null;
-  if (!Array.isArray(value) || value.length > 20) fail('ble_slots harus berupa array maksimal 20 slot');
+  // Satu slot per personel di unit (firmware MAX_WORKERS).
+  if (!Array.isArray(value) || value.length > FIRMWARE_MAX_WORKERS) fail(`ble_slots harus berupa array maksimal ${FIRMWARE_MAX_WORKERS} slot`);
   const seen = new Set();
   // Satu sesi: 1 SID hanya punya 1 iTag dan 1 iTag hanya milik 1 SID.
   const seenSids = new Set();
@@ -36,7 +38,7 @@ function parseSlots(value) {
   return value.map(item => {
     if (!item || typeof item !== 'object' || Array.isArray(item)) fail('Slot BLE tidak valid');
     const slot = item.slot;
-    if (!Number.isSafeInteger(slot) || slot < 1 || slot > 20 || seen.has(slot)) fail('Nomor slot BLE tidak valid');
+    if (!Number.isSafeInteger(slot) || slot < 1 || slot > FIRMWARE_MAX_WORKERS || seen.has(slot)) fail('Nomor slot BLE tidak valid');
     seen.add(slot);
     for (const key of ['present', 'pending']) {
       if (item[key] !== undefined && typeof item[key] !== 'boolean') fail(`${key} slot BLE tidak valid`);

@@ -245,11 +245,14 @@ test('validateTelemetry accepts WIFI_CONNECTED event IDs containing an IPv4 UID'
 // Event type classification
 // ============================================================================
 test('eventType maps ESP32 events correctly', () => {
-  const inEvents = ['SUPERVISOR_LOCK_IN', 'SUPERVISOR_EXTRA_LOCK_IN', 'MECHANIC_LOG_IN', 'REFUEL_START'];
-  const outEvents = ['SUPERVISOR_LOG_OUT', 'SUPERVISOR_EXTRA_LOG_OUT', 'MECHANIC_LOG_OUT', 'REFUEL_END'];
+  const inEvents = ['SUPERVISOR_LOCK_IN', 'SUPERVISOR_EXTRA_LOCK_IN', 'MECHANIC_LOG_IN', 'REFUEL_START', 'SUPERVISOR_TAKEOVER'];
+  const outEvents = ['SUPERVISOR_LOG_OUT', 'SUPERVISOR_EXTRA_LOG_OUT', 'MECHANIC_LOG_OUT', 'REFUEL_END',
+    'MECHANIC_FORCED_OUT', 'SUPERVISOR_FORCED_OUT'];
   const checkEvents = ['HEARTBEAT_SYNC', 'REGISTER_NEW_CARD', 'GPS_FIX_LOCKED',
     'WIFI_CONNECTED', 'SCAN_REJECTED_UNREGISTERED', 'SCAN_REJECTED_DUPLICATE',
-    'SCAN_REJECTED_NOT_SPV', 'SESSION_CLOSED_NORMAL', 'HARDWARE_HARD_RESET'];
+    'SCAN_REJECTED_NOT_SPV', 'SESSION_CLOSED_NORMAL', 'HARDWARE_HARD_RESET',
+    'FORCE_EXIT_ARMED', 'FORCE_EXIT_APPROVED', 'FORCE_EXIT_CANCELLED', 'FORCE_EXIT_TIMEOUT',
+    'HARDWARE_HARD_RESET_REFUSED_PERSONNEL_INSIDE'];
 
   for (const ev of inEvents) assert.equal(eventType(ev), 'IN', `${ev} should be IN`);
   for (const ev of outEvents) assert.equal(eventType(ev), 'OUT', `${ev} should be OUT`);
@@ -381,9 +384,11 @@ test('validateTelemetry accepts device health snapshots and rejects invalid coun
     ble_tag_count: 2,
     mechanics_tapped: 3
   }));
-  assert.throws(() => validateTelemetry({ event_id: 'evt-bad-ble-count', ble_tag_count: 21 }), /ble_tag_count/);
-  assert.doesNotThrow(() => validateTelemetry({ event_id: 'evt-multi-job-tap-count', mechanics_tapped: 19 }));
-  assert.throws(() => validateTelemetry({ event_id: 'evt-bad-tap-count', mechanics_tapped: 21 }), /mechanics_tapped/);
+  // Firmware: MAX_WORKERS = 50 personel, GEO_MAX_TAGS = 64 iTag.
+  assert.doesNotThrow(() => validateTelemetry({ event_id: 'evt-full-ble-count', ble_tag_count: 64 }));
+  assert.throws(() => validateTelemetry({ event_id: 'evt-bad-ble-count', ble_tag_count: 65 }), /ble_tag_count/);
+  assert.doesNotThrow(() => validateTelemetry({ event_id: 'evt-multi-job-tap-count', mechanics_tapped: 49 }));
+  assert.throws(() => validateTelemetry({ event_id: 'evt-bad-tap-count', mechanics_tapped: 51 }), /mechanics_tapped/);
   assert.throws(() => validateTelemetry({ event_id: 'evt-bad-sd-count', sd_user_count: -1 }), /sd_user_count/);
   assert.throws(() => validateTelemetry({ event_id: 'evt-bad-ble-state', ble_scan_ok: 'yes' }), /ble_scan_ok/);
 });

@@ -1,4 +1,5 @@
 import pool from '../config/database.js';
+import { TAP_IN_EVENTS, TAP_OUT_EVENTS } from '../domain/telemetry.js';
 
 // Safe to run repeatedly.  Some earlier backend versions saved valid RFID
 // events only in audit_logs, so mirror only the entries that are still absent
@@ -12,7 +13,7 @@ const repairQuery = `
     a.rfid_uid,
     u.nama,
     CASE
-      WHEN a.event IN ('SUPERVISOR_LOCK_IN', 'SUPERVISOR_EXTRA_LOCK_IN', 'MECHANIC_LOG_IN', 'REFUEL_START') THEN 'IN'
+      WHEN a.event IN (?) THEN 'IN'
       ELSE 'OUT'
     END,
     a.event,
@@ -21,10 +22,7 @@ const repairQuery = `
     a.tanggal
   FROM audit_logs a
   LEFT JOIN users u ON u.rfid_uid = a.rfid_uid OR u.sid = a.rfid_uid
-  WHERE a.event IN (
-    'SUPERVISOR_LOCK_IN', 'SUPERVISOR_EXTRA_LOCK_IN', 'MECHANIC_LOG_IN', 'REFUEL_START',
-    'SUPERVISOR_LOG_OUT', 'SUPERVISOR_EXTRA_LOG_OUT', 'MECHANIC_LOG_OUT', 'REFUEL_END'
-  )
+  WHERE a.event IN (?)
   AND NOT EXISTS (
     SELECT 1
     FROM tapping_history t
@@ -36,7 +34,7 @@ const repairQuery = `
 `;
 
 try {
-  const [result] = await pool.query(repairQuery);
+  const [result] = await pool.query(repairQuery, [[...TAP_IN_EVENTS], [...TAP_IN_EVENTS, ...TAP_OUT_EVENTS]]);
   console.log(`Tapping-history repair complete: ${result.affectedRows} row(s) restored.`);
 } catch (error) {
   console.error('Tapping-history repair failed:', error.message);

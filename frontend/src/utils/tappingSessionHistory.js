@@ -4,7 +4,11 @@ const tapEvents = new Set([
   'MECHANIC_LOG_IN',
   'SUPERVISOR_LOG_OUT',
   'SUPERVISOR_EXTRA_LOG_OUT',
-  'MECHANIC_LOG_OUT'
+  'MECHANIC_LOG_OUT',
+  // Reset paksa oleh pengawas: dikeluarkan = keluar, ambil alih = masuk.
+  'MECHANIC_FORCED_OUT',
+  'SUPERVISOR_FORCED_OUT',
+  'SUPERVISOR_TAKEOVER'
 ]);
 const sessionEnds = new Set(['SUPERVISOR_LOG_OUT']);
 

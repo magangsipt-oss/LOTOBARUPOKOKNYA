@@ -465,6 +465,21 @@ test('malformed BLE slots are rejected before touching the database', async () =
   }
 });
 
+test('BLE slots accept one slot per personnel up to the firmware limit of 50', async () => {
+  const slots = count => Array.from({ length: count }, (_, index) => ({ slot: index + 1, sid: `SID${index + 1}`, mac: null }));
+  pool.getConnection = async () => { throw new Error('must not connect'); };
+  let res = await invoke('reportPresence', { id_box: 'BOX-1', ble_tags: [], ble_slots: slots(51) });
+  assert.equal(res.statusCode, 400);
+  res = await invoke('reportPresence', { id_box: 'BOX-1', ble_tags: [], ble_slots: [{ slot: 51, sid: 'SID51', mac: null }] });
+  assert.equal(res.statusCode, 400);
+  let connected = false;
+  // 50 slot lolos validasi dan baru berhenti saat membuka koneksi database.
+  pool.getConnection = async () => { connected = true; throw new Error('stop after validation'); };
+  res = await invoke('reportPresence', { id_box: 'BOX-1', ble_tags: [], ble_slots: slots(50) });
+  assert.equal(connected, true);
+  assert.notEqual(res.statusCode, 400);
+});
+
 test('one session binds each SID to one iTag and each iTag to one SID', async () => {
   for (const ble_slots of [
     [{ slot: 1, sid: 'MEK1', mac }, { slot: 2, sid: 'MEK2', mac: mac.toLowerCase() }],
