@@ -473,7 +473,9 @@ struct PhotoSyncAttempt {
     unsigned long attemptedAt = 0;
 };
 
-const uint8_t MAX_RAM_USERS = 50;
+// Cache lookup dan antrean foto berbagi batas ini. Sisakan heap untuk TLS dan
+// buffer Wi-Fi; seluruh pengguna tetap tersedia di SD, terpisah dari MAX_WORKERS.
+const uint8_t MAX_RAM_USERS = 20;
 WorkerInfo ramUserCache[MAX_RAM_USERS];
 int ramUserCount = 0;
 PhotoSyncAttempt photoSyncAttempts[MAX_RAM_USERS];
