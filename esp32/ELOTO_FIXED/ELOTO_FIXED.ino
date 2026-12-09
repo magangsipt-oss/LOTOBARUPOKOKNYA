@@ -118,8 +118,17 @@ volatile bool bleHalted = false;
 const uint32_t BLE_RESUME_QUIET_MS = 1500;
 const uint32_t BLE_INIT_HANG_MS = 10000;
 // Log lapangan: init berhasil pada free~48 KB/largest~13 KB; macet saat largest~5 KB.
-const uint32_t BLE_INIT_MIN_FREE_HEAP = 42000;
+// Kapasitas 50 personel menurunkan heap ~11,5 KB dari versi 20 personel (48 KB -> ~36 KB saat init BLE).
+// Penyebab macet di lapangan adalah blok terbesar kecil (BLE_INIT_MIN_BLOCK), jadi batas heap bebas
+// diturunkan ke 34 KB dan bisa diatur lewat config SD: BLE_MIN_FREE_HEAP=<byte>. Pantau dengan HEAP_DEBUG=1.
+uint32_t BLE_INIT_MIN_FREE_HEAP = 34000;
 const uint32_t BLE_INIT_MIN_BLOCK = 9000;
+// Flag diagnosis heap dari config SD (HEAP_DEBUG=1). Handle hanya untuk task permanen; task BLE bisa
+// dihapus kapan saja saat HTTPS, jadi sisa stack-nya dilaporkan oleh task itu sendiri.
+bool heapDebugEnabled = false;
+TaskHandle_t networkTaskHandle = NULL;
+TaskHandle_t photoSyncTaskHandle = NULL;
+volatile int32_t bleTaskStackFree = -1;
 
 void setNetworkIoOwner(const char *owner) {
     strlcpy(networkIoOwner, owner, sizeof(networkIoOwner));
@@ -429,7 +438,7 @@ struct AuditEntry {
 };
 
 struct NetworkJob {
-    char event[48];
+    char event[40];    // nama event terpanjang 35 karakter; 64 slot antrean x 8 byte = hemat 512 B heap
     char uid[16];
     uint32_t epoch;    // Waktu UTC saat event terjadi; 0 bila jam belum sinkron (NTP/GPS)
     uint32_t eventMs;  // millis() saat event terjadi, untuk menghitung waktu bila jam sinkron belakangan
@@ -693,14 +702,33 @@ unsigned long gpsLastValidResponseMillis = 0;
 unsigned long gpsLastRecoveryMillis = 0;
 uint8_t gpsSatellitesInView = 0;
 uint8_t gpsSatellitesUsed = 0;
-// Sensor baterai opsional (diatur di config SD). Tanpa rangkaian, header menampilkan "--" (tidak menebak).
-int batteryAdcPin = -1;            // GPIO ADC1: 32, 35, 36, atau 39 lewat pembagi tegangan
-float batteryDividerRatio = 2.0f;  // Vbaterai / Vpin, mis. 100k:100k = 2.0
-int chargeDetectPin = -1;          // status charger, mis. pin CHRG TP4056 (open-drain, aktif LOW)
-bool chargeActiveLow = true;
+// Baterai Li-ion 3S (18650, BMS 12,6 V: penuh 12,6 V, nominal 11,1 V) dipantau dua modul sensor tegangan yang
+// sama (pembagi resistor, mis. "Voltage Sensor 0-25V"): satu ke kabel merah (+) baterai, satu ke +DC input
+// modul charger. Semua nilai bisa diubah di config SD. Pin -1 = sensor tidak dipakai; header menampilkan "--".
+int batteryAdcPin = 35;            // GPIO ADC1 (32/35/36/39): modul sensor di + baterai
+float batteryDividerRatio = 5.0f;  // Vbaterai / Vpin; modul 0-25V = (30k + 7.5k) / 7.5k = 5
+uint8_t batteryCellCount = 3;      // sel Li-ion seri (3S); persen dihitung dari tegangan per sel
+int chargeDetectPin = 32;          // GPIO ADC1: modul sensor di +DC input charger
+float chargeDividerRatio = 5.0f;
+float chargeMinVolts = 4.0f;       // +DC charger di atas ini = charger tercolok
 int batteryPercent = -1;           // -1 = tidak diketahui
 bool batteryCharging = false;
+// Animasi isi baterai saat mengisi: frame 0 = persen sebenarnya, frame terakhir = penuh, tiap 500 ms.
+const uint8_t BATTERY_CHARGE_ANIM_STEPS = 4;
+const uint32_t BATTERY_CHARGE_ANIM_MS = 500;
+uint8_t batteryChargeAnimFrame = 0;
 float batteryVoltageFiltered = 0.0f;
+// Di bagian datar kurva Li-ion (3,73-3,80 V/sel = 20-40%) selisih 10 mV per sel (30 mV baterai, 6 mV di pin ADC)
+// sudah 3%, sedangkan derau ADC ESP32 dan lonjakan beban (Wi-Fi, SIM808, solenoid) lebih besar dari itu. Isi
+// baterai sebenarnya turun 1% dalam hitungan menit, jadi tegangan dihaluskan lambat dan persen tampil bergerak
+// 1% per langkah ke satu arah (turun saat tidak mengisi, naik saat mengisi), seperti indikator baterai ponsel.
+const float BATTERY_EMA_ALPHA = 0.05f;        // perataan per detik, konstanta waktu ~20 detik
+const uint32_t BATTERY_STEP_MS = 15000;       // persen tampil berubah paling cepat 1% tiap 15 detik
+const int BATTERY_REVERSE_PERCENT = 5;        // arah sebaliknya (naik tanpa charger) butuh selisih >= 5%
+const uint8_t BATTERY_SETTLE_SAMPLES = 20;    // 20 detik pertama persen mengikuti rata-rata langsung
+const uint32_t BATTERY_CHARGE_SETTLE_MS = 60000;  // setelah charger dicolok/dicabut, tunggu perataan menyusul
+float chargeInputVolts = 0.0f;
+float batteryRawVolts = 0.0f;      // pembacaan terakhir tanpa perataan, untuk log diagnosis
 float gpsHdop = 99.9f;
 bool gpsHdopValid = false;
 bool gpsSatellitesVisibleValid = false;
@@ -775,6 +803,7 @@ void drawBleBadge(bool isConnected);
 void drawHeaderStatus();
 void setupBatteryMonitor();
 void serviceBattery();
+void serviceHeaderTick();
 void drawBluetoothIcon(int16_t cx, int16_t cy, uint16_t color);
 void drawTftFooter(const String &leftText, const String &rightText);
 void drawTftFooterSingle(const String &btnText);
@@ -1005,6 +1034,17 @@ bool initializeSDCard() {
     return terhubung;
 }
 
+// Sensor tegangan hanya boleh di ADC1 (ADC2 tidak bisa dibaca saat Wi-Fi aktif); pin lain = tidak dipakai.
+int adc1SensorPin(int pin) {
+    return (pin == 32 || pin == 35 || pin == 36 || pin == 39) ? pin : -1;
+}
+
+// Pakai angka dari config hanya bila masuk akal; teks rusak atau di luar batas mempertahankan nilai bawaan.
+void setConfigFloat(float &target, const String &value, float minValue, float maxValue) {
+    float parsed = value.toFloat();
+    if (parsed >= minValue && parsed <= maxValue) target = parsed;
+}
+
 // Muat profil Wi-Fi opsional; placeholder tidak pernah dipakai untuk koneksi.
 void loadConfigFromSD() {
     String indexedSsids[MAX_WIFI_PROFILES];
@@ -1041,16 +1081,23 @@ void loadConfigFromSD() {
                 } else if (key == "PASS") {
                     wifi_password = value;
                 } else if (key == "BATTERY_ADC_PIN") {
-                    int pin = value.toInt();
-                    batteryAdcPin = (pin == 32 || pin == 35 || pin == 36 || pin == 39) ? pin : -1;
+                    batteryAdcPin = adc1SensorPin(value.toInt());
                 } else if (key == "BATTERY_DIVIDER") {
-                    float ratio = value.toFloat();
-                    if (ratio >= 1.0f && ratio <= 10.0f) batteryDividerRatio = ratio;
+                    setConfigFloat(batteryDividerRatio, value, 1.0f, 10.0f);
+                } else if (key == "BATTERY_CELLS") {
+                    int cells = value.toInt();
+                    if (cells >= 1 && cells <= 6) batteryCellCount = (uint8_t)cells;
                 } else if (key == "CHARGE_PIN") {
-                    int pin = value.toInt();
-                    chargeDetectPin = (pin == 32 || pin == 35 || pin == 36 || pin == 39) ? pin : -1;
-                } else if (key == "CHARGE_ACTIVE") {
-                    chargeActiveLow = !value.equalsIgnoreCase("HIGH");
+                    chargeDetectPin = adc1SensorPin(value.toInt());
+                } else if (key == "CHARGE_DIVIDER") {
+                    setConfigFloat(chargeDividerRatio, value, 1.0f, 10.0f);
+                } else if (key == "CHARGE_MIN_V") {
+                    setConfigFloat(chargeMinVolts, value, 1.0f, 30.0f);
+                } else if (key == "BLE_MIN_FREE_HEAP") {
+                    long bytes = value.toInt();
+                    if (bytes >= 24000 && bytes <= 60000) BLE_INIT_MIN_FREE_HEAP = (uint32_t)bytes;
+                } else if (key == "HEAP_DEBUG") {
+                    heapDebugEnabled = value == "1" || value.equalsIgnoreCase("ON") || value.equalsIgnoreCase("TRUE");
                 } else {
                     size_t slot = 0;
                     eloto::WifiConfigField field = eloto::WIFI_CONFIG_NONE;
@@ -1254,7 +1301,9 @@ const uint16_t HEADER_INK = ELOTO_BG;
 const uint16_t HEADER_PAPER = ELOTO_HEADER;
 const uint16_t HEADER_DIM = 0xFC71;     // RGB(255,140,140): putih pudar di atas merah
 const uint16_t HEADER_CHARGE = 0x362B;  // RGB(52,199,89): hijau saat mengisi daya
-const uint16_t HEADER_LOW = 0xFE60;     // RGB(255,204,0): kuning saat baterai <= 20%
+const uint16_t HEADER_HIGH = HEADER_CHARGE;  // hijau saat baterai > 75% (sama dengan hijau mengisi)
+const uint16_t HEADER_MID = 0xFE60;     // RGB(255,204,0): kuning saat baterai 21-75%
+const uint16_t HEADER_LOW = 0xE0E3;     // RGB(225,29,29): merah saat baterai <= 20%
 const uint16_t COLOR_PURE_BLACK = 0x0000;
 
 void setHeaderFont() {
@@ -1319,39 +1368,62 @@ void drawWifiStatus(int16_t cx, bool connected) {
     if (!connected) drawHeaderCross(cx + 10, cy - 2);
 }
 
-// Ikon petir: tanda sedang diisi daya, atau peringatan "isi daya" saat baterai <= 20%.
+// Ikon petir kecil 7x11 px untuk di dalam badan baterai: tanda sedang diisi daya, atau peringatan
+// "isi daya" saat baterai <= 20%.
 void drawChargeBolt(int16_t cx, int16_t cy, uint16_t color) {
-    tft.fillTriangle(cx + 2, cy - 6, cx - 4, cy + 1, cx + 1, cy + 1, color);
-    tft.fillTriangle(cx - 1, cy - 1, cx + 4, cy - 1, cx - 2, cy + 6, color);
+    tft.fillTriangle(cx + 1, cy - 5, cx - 3, cy + 1, cx + 1, cy + 1, color);
+    tft.fillTriangle(cx - 1, cy - 1, cx + 3, cy - 1, cx - 2, cy + 5, color);
 }
 
-// Baterai gaya ponsel 36x16 px, kepala di kanan, angka persen di dalam badan. Isi tumbuh dari kiri:
-// putih normal, hijau saat mengisi, kuning saat <= 20%. Petir di kiri baterai saat mengisi (menyala)
-// atau baterai <= 20% (berkedip). Tanpa sensor: badan pudar berisi "--".
+// Warna isi baterai menurut persen: > 75% hijau, 21-75% kuning, <= 20% merah (hijau bergerak saat mengisi).
+uint16_t batteryFillColor(int level) {
+    if (level > 75) return HEADER_HIGH;
+    if (level > 20) return HEADER_MID;
+    return HEADER_LOW;
+}
+
+// Baterai gaya ponsel 34x14 px, setinggi ikon header lain (dasar di HEADER_ICON_BOTTOM), kepala di kanan.
+// Isi tumbuh dari kiri: hijau > 75%, kuning 21-75%, merah <= 20%. Saat mengisi, isi hijau bergerak dari
+// persen sekarang sampai penuh lalu mengulang (batteryChargeAnimFrame). Petir dan angka persen (Font 2)
+// berdampingan di tengah badan: petir menyala saat mengisi, berkedip saat <= 20%. Tanpa sensor: "--".
 void drawBatteryIndicator(int16_t rightX, int percent, bool charging, bool blinkOn) {
-    const int16_t w = 36, h = 16, r = 4;
+    const int16_t w = 34, h = 14, r = 3;
     const int16_t x = rightX - 3 - w;
-    const int16_t y = HEADER_CY - h / 2;
-    tft.fillRect(x - 11, 0, 480 - (x - 11), HEADER_H, HEADER_PAPER);
+    const int16_t y = HEADER_ICON_BOTTOM - h;
+    const int16_t cy = y + h / 2;
+    tft.fillRect(x - 3, 0, 480 - (x - 3), HEADER_H, HEADER_PAPER);
     bool known = percent >= 0;
     int level = known ? constrain(percent, 0, 100) : 0;
+    int fillLevel = charging
+        ? level + (100 - level) * batteryChargeAnimFrame / BATTERY_CHARGE_ANIM_STEPS
+        : level;
     tft.fillRoundRect(x, y, w, h, r, HEADER_DIM);
-    tft.fillRect(x + w + 1, y + 5, 2, h - 10, level >= 100 ? HEADER_INK : HEADER_DIM);
-    if (known && level > 0) {
-        int16_t fillW = (int16_t)(w * level / 100);
+    tft.fillRect(x + w + 1, y + 4, 2, h - 8, fillLevel >= 100 ? HEADER_INK : HEADER_DIM);
+    if ((known || charging) && fillLevel > 0) {
+        int16_t fillW = (int16_t)(w * fillLevel / 100);
         if (fillW < 2) fillW = 2;
-        uint16_t fillColor = charging ? HEADER_CHARGE : (level <= 20 ? HEADER_LOW : HEADER_INK);
+        uint16_t fillColor = charging ? HEADER_CHARGE : batteryFillColor(level);
+        // Isi merah diberi bingkai merah muda 1 px agar tidak menyatu dengan latar header yang merah.
+        const int16_t inset = (fillColor == HEADER_LOW) ? 1 : 0;
         // Potong badan bulat penuh ke lebar isi agar sudut kiri tetap membulat.
-        tft.setViewport(x, y, fillW, h, false);
-        tft.fillRoundRect(x, y, w, h, r, fillColor);
+        tft.setViewport(x + inset, y + inset, max<int16_t>(fillW - inset, 1), h - 2 * inset, false);
+        tft.fillRoundRect(x + inset, y + inset, w - 2 * inset, h - 2 * inset, r - inset, fillColor);
         tft.resetViewport();
     }
+    // Petir + angka dipusatkan sebagai satu kelompok di dalam badan. Saat peringatan baterai lemah, ruang
+    // petir tetap dipesan agar angka tidak bergeser kiri-kanan ketika petir berkedip.
     bool lowWarning = known && level <= 20 && !charging;
-    if (charging || (lowWarning && blinkOn)) drawChargeBolt(x - 6, HEADER_CY, HEADER_INK);
-    tft.setTextDatum(MC_DATUM);
-    tft.setTextColor(COLOR_PURE_BLACK);
-    setHeaderFont();
-    tft.drawString(known ? String(level) : String("--"), x + w / 2, HEADER_CY - 1);
+    bool reserveBolt = charging || lowWarning;
+    const int16_t boltW = 7, boltGap = 1;
+    String label = known ? String(level) : String("--");
+    tft.setTextFont(2);  // angka 8 px per digit: "100" + petir muat di badan 34 px
+    tft.setTextSize(1);
+    int16_t boltSpace = reserveBolt ? boltW + boltGap : 0;
+    int16_t left = x + (w - (boltSpace + tft.textWidth(label))) / 2;
+    if (charging || (lowWarning && blinkOn)) drawChargeBolt(left + boltW / 2, cy, HEADER_INK);
+    tft.setTextDatum(ML_DATUM);
+    tft.setTextColor(HEADER_INK);  // putih, serasi dengan ikon header lain
+    tft.drawString(label, left + boltSpace, cy);
 }
 
 // Status BLE: ikon Bluetooth + jumlah tag di sebelahnya; pudar + silang bila tidak ada tag
@@ -1378,7 +1450,7 @@ void drawHeaderStatus() {
     drawBleBadge(geoHealthy && (geoCount > 0));
     drawSdCardIcon(84, sdCardMounted);
     bool wifiReady = WiFi.status() == WL_CONNECTED && WiFi.localIP().toString() != "0.0.0.0";
-    drawWifiStatus(402, wifiReady);
+    drawWifiStatus(410, wifiReady);  // jarak ke baterai ~10 px, setara jarak antar-ikon di kiri
     drawBatteryIndicator(HEADER_RIGHT_EDGE, batteryPercent, batteryCharging, (millis() / 1000) % 2 == 0);
     restoreHeaderTextStyle();
 }
@@ -1388,18 +1460,12 @@ String twoDigits(unsigned long value) {
     return value < 10 ? String("0") + String(value) : String(value);
 }
 
-// Perbarui jam sesi pada header TFT. Di luar sesi LOTO, header menampilkan lama box menyala.
+// Perbarui jam header TFT: selalu lama box menyala, berjalan terus sejak daya masuk. Jam ini tidak kembali
+// ke 00:00:00 saat sesi dimulai (hitung mundur PERSIAPAN) atau selesai. Lama sesi tetap dikirim ke backend
+// lewat session_elapsed_ms.
 void updateHeaderClock(bool forceRedraw) {
     static String lastClockText = "";
-    String clockText;
-    if (!isSessionActive) {
-        clockText = formatPowerOnTime(powerOnSeconds());
-    } else {
-        unsigned long elapsedSeconds = (millis() - sessionStartTime) / 1000;
-        clockText = twoDigits(elapsedSeconds / 3600) + ":" +
-                    twoDigits((elapsedSeconds / 60) % 60) + ":" +
-                    twoDigits(elapsedSeconds % 60);
-    }
+    String clockText = formatPowerOnTime(powerOnSeconds());
     if (!forceRedraw && clockText == lastClockText) return;
     lastClockText = clockText;
 
@@ -1411,9 +1477,9 @@ void updateHeaderClock(bool forceRedraw) {
     restoreHeaderTextStyle();
 }
 
-// Perkiraan isi baterai Li-ion 1 sel dari tegangan istirahat. Saat mengisi, tegangan naik sehingga
-// persentase terbaca sedikit lebih tinggi; saat beban berat sedikit lebih rendah.
-int liIonPercentFromVoltage(float volts) {
+// Perkiraan isi satu sel Li-ion dari tegangan istirahat (kurva tidak linear). Saat charger tercolok tegangan
+// naik, jadi persen terbaca lebih tinggi dari isi sebenarnya; saat beban berat (solenoid) sedikit lebih rendah.
+int liIonPercentFromCellVoltage(float volts) {
     static const float table[][2] = {
         {4.20f, 100}, {4.15f, 95}, {4.11f, 90}, {4.08f, 85}, {4.02f, 80}, {3.98f, 75}, {3.95f, 70},
         {3.91f, 65}, {3.87f, 60}, {3.85f, 55}, {3.84f, 50}, {3.82f, 45}, {3.80f, 40}, {3.79f, 35},
@@ -1432,46 +1498,130 @@ int liIonPercentFromVoltage(float volts) {
     return 0;
 }
 
-// Siapkan pin sensor baterai/charger dari config SD. Aman dipanggil lebih dari sekali.
-void setupBatteryMonitor() {
-    if (batteryAdcPin >= 0) {
-        pinMode(batteryAdcPin, INPUT);
-        analogSetPinAttenuation(batteryAdcPin, ADC_11db);
+// Tegangan di sisi modul sensor: 16 sampel ADC (mV terkalibrasi eFuse) diurutkan, 4 terendah dan 4 tertinggi
+// dibuang (lonjakan derau saat Wi-Fi memancar), 8 sisanya dirata-rata lalu dikali rasio pembagi.
+// ADC ESP32 jenuh sekitar 3,1 V, jadi rasio 5 membaca paling tinggi sekitar 15,5 V.
+float readSensorVolts(int pin, float dividerRatio) {
+    const uint8_t SAMPLES = 16, TRIM = 4;
+    uint16_t sorted[SAMPLES];
+    for (uint8_t i = 0; i < SAMPLES; i++) {
+        uint16_t mv = (uint16_t)analogReadMilliVolts(pin);
+        uint8_t j = i;
+        while (j > 0 && sorted[j - 1] > mv) { sorted[j] = sorted[j - 1]; j--; }
+        sorted[j] = mv;
     }
-    // Aktif LOW (pin CHRG open-drain): pin 32 memakai pull-up internal; GPIO 35/36/39 perlu pull-up 10k ke 3V3.
-    // Aktif HIGH (5V USB lewat pembagi 10k/20k): tanpa pull-up agar tegangan saat charger dicabut tetap 0 V.
-    if (chargeDetectPin >= 0) {
-        bool usePullUp = chargeActiveLow && chargeDetectPin == 32;
-        pinMode(chargeDetectPin, usePullUp ? INPUT_PULLUP : INPUT);
-    }
-    Serial.printf("[BATT] adc_pin=%d divider=%.2f charge_pin=%d active_%s\n",
-        batteryAdcPin, batteryDividerRatio, chargeDetectPin, chargeActiveLow ? "low" : "high");
+    uint32_t sum = 0;
+    for (uint8_t i = TRIM; i < SAMPLES - TRIM; i++) sum += sorted[i];
+    return (sum / (float)(SAMPLES - 2 * TRIM)) / 1000.0f * dividerRatio;
 }
 
-// Baca tegangan baterai (rata-rata + perataan) dan status charger; dipanggil tiap detik.
+// Siapkan pin sensor baterai/charger dari config SD. Aman dipanggil lebih dari sekali.
+void setupBatteryMonitor() {
+    if (chargeDetectPin == batteryAdcPin) chargeDetectPin = -1;  // satu pin tidak bisa membaca dua modul
+    // Tanpa pull-up: modul sensor sudah punya resistor ke GND, jadi pin terbaca 0 V saat sumbernya lepas.
+    for (int pin : {batteryAdcPin, chargeDetectPin}) {
+        if (pin < 0) continue;
+        pinMode(pin, INPUT);
+        analogSetPinAttenuation(pin, ADC_11db);
+    }
+    Serial.printf("[BATT] baterai pin=%d x%.2f %uS Li-ion | charger pin=%d x%.2f min %.1fV\n",
+        batteryAdcPin, batteryDividerRatio, batteryCellCount,
+        chargeDetectPin, chargeDividerRatio, chargeMinVolts);
+    // Baca sekali saat menyala agar layar pertama langsung menampilkan persen, bukan "--".
+    serviceBattery();
+    Serial.printf("[BATT] awal: baterai=%.2fV %d%% | charger=%.2fV\n", batteryRawVolts, batteryPercent, chargeInputVolts);
+}
+
+// Baca tegangan baterai (rata-rata + perataan) dan tegangan +DC charger; dipanggil tiap detik.
 void serviceBattery() {
     static uint8_t chargeVotes = 0;
+    static bool chargePrimed = false;
+    static uint32_t lastLogAt = 0;
+    static bool lastLoggedCharging = false;
+    static uint32_t lastStepAt = 0;
+    static uint8_t batterySamples = 0;
+    static bool stepCharging = false;
+    static uint32_t chargeChangedAt = 0;
+    static bool batteryRecovering = false;
+    // Selama pulsa relay (hitung mundur solenoid) tegangan baterai turun sesaat dan ada derau solenoid:
+    // jangan diukur, tampilkan nilai terakhir. Header tetap diperbarui dari serviceHeaderTick().
+    if (relayPulseActive) return;
     if (chargeDetectPin >= 0) {
-        bool level = digitalRead(chargeDetectPin) == HIGH;
-        bool chargingNow = chargeActiveLow ? !level : level;
-        // Dua pembacaan berturut-turut sama agar ikon tidak berkedip saat kontak goyang.
-        chargeVotes = chargingNow ? min<uint8_t>(chargeVotes + 1, 2) : (chargeVotes > 0 ? chargeVotes - 1 : 0);
+        chargeInputVolts = readSensorVolts(chargeDetectPin, chargeDividerRatio);
+        // Histeresis 0,3 V + dua pembacaan berturut-turut agar ikon tidak berkedip saat colokan goyang.
+        float threshold = batteryCharging ? chargeMinVolts - 0.3f : chargeMinVolts;
+        bool chargingNow = chargeInputVolts >= threshold;
+        if (!chargePrimed) {
+            // Saat menyala langsung pakai pembacaan pertama agar layar pertama sudah benar.
+            chargePrimed = true;
+            chargeVotes = chargingNow ? 2 : 0;
+        } else {
+            chargeVotes = chargingNow ? min<uint8_t>(chargeVotes + 1, 2) : (chargeVotes > 0 ? chargeVotes - 1 : 0);
+        }
         if (chargeVotes == 2) batteryCharging = true;
         else if (chargeVotes == 0) batteryCharging = false;
     } else {
+        chargeInputVolts = 0.0f;
+        chargeVotes = 0;
         batteryCharging = false;
     }
 
-    if (batteryAdcPin < 0) { batteryPercent = -1; return; }
-    uint32_t sum = 0;
-    for (uint8_t i = 0; i < 8; i++) sum += analogReadMilliVolts(batteryAdcPin);
-    float volts = (sum / 8.0f) / 1000.0f * batteryDividerRatio;
-    // Di luar rentang sel Li-ion berarti rangkaian belum terpasang atau rasio salah: jangan menebak.
-    if (volts < 2.5f || volts > 4.5f) { batteryPercent = -1; batteryVoltageFiltered = 0.0f; return; }
-    batteryVoltageFiltered = batteryVoltageFiltered <= 0.0f ? volts : batteryVoltageFiltered * 0.8f + volts * 0.2f;
-    int percent = liIonPercentFromVoltage(batteryVoltageFiltered);
-    // Histeresis 2% agar angka tidak naik-turun tiap detik.
-    if (batteryPercent < 0 || abs(percent - batteryPercent) >= 2 || percent == 0 || percent == 100) batteryPercent = percent;
+    if (batteryAdcPin < 0) {
+        batteryPercent = -1;
+        batteryRawVolts = 0.0f;
+    } else {
+        float volts = readSensorVolts(batteryAdcPin, batteryDividerRatio);
+        batteryRawVolts = volts;
+        float cellVolts = volts / batteryCellCount;
+        // Di luar rentang sel Li-ion: jangan menebak ("--"). Pengecualian: modul baterai tidak membaca tegangan
+        // tetapi charger tercolok = baterai dianggap habis (mis. BMS memutus karena kosong) -> tampil 0%.
+        if (cellVolts < 2.5f && batteryCharging) {
+            batteryPercent = 0;
+            batteryVoltageFiltered = 0.0f;
+        } else if (cellVolts < 2.5f || cellVolts > 4.5f) {
+            batteryPercent = -1;
+            batteryVoltageFiltered = 0.0f;
+        } else {
+            if (batteryVoltageFiltered <= 0.0f) batterySamples = 0;  // menyala / baterai baru tersambung
+            if (batterySamples < 255) batterySamples++;
+            // 20 detik pertama: rata-rata biasa (1/n) agar satu pembacaan saat beban tinggi tidak jadi patokan;
+            // setelah itu perataan lambat.
+            float alpha = max(1.0f / batterySamples, BATTERY_EMA_ALPHA);
+            batteryVoltageFiltered += (volts - batteryVoltageFiltered) * alpha;
+            int estimate = liIonPercentFromCellVoltage(batteryVoltageFiltered / batteryCellCount);
+            if (batteryCharging != stepCharging) {
+                // Charger baru dicolok/dicabut: rata-rata tegangan masih menyusul, jangan anggap itu pemulihan.
+                stepCharging = batteryCharging;
+                chargeChangedAt = millis();
+                batteryRecovering = false;
+            }
+            int diff = estimate - batteryPercent;
+            bool against = batteryCharging ? diff < 0 : diff > 0;  // naik tanpa charger / turun saat mengisi
+            if (!against) batteryRecovering = false;
+            else if (abs(diff) >= BATTERY_REVERSE_PERCENT && millis() - chargeChangedAt >= BATTERY_CHARGE_SETTLE_MS) batteryRecovering = true;
+            if (batteryPercent < 0 || batterySamples <= BATTERY_SETTLE_SAMPLES) {
+                // Persen langsung tampil saat menyala, lalu dirapikan selama 20 detik pertama.
+                batteryPercent = estimate;
+                lastStepAt = millis();
+            } else if (diff != 0 && (!against || batteryRecovering) && millis() - lastStepAt >= BATTERY_STEP_MS) {
+                // Derau kecil ke arah sebaliknya diabaikan, jadi angka tidak bolak-balik 30-29-27-30. Selisih
+                // >= 5% (beban berat dilepas, baterai diganti) diikuti sampai angka menyusul tegangan sebenarnya.
+                batteryPercent += diff > 0 ? 1 : -1;
+                lastStepAt = millis();
+            }
+        }
+    }
+
+    // Log untuk kalibrasi: bandingkan dengan multimeter lalu atur BATTERY_DIVIDER/CHARGE_DIVIDER.
+    if (batteryCharging != lastLoggedCharging || millis() - lastLogAt >= 30000UL) {
+        lastLogAt = millis();
+        lastLoggedCharging = batteryCharging;
+        // Tegangan mentah dicetak juga saat persen -1 agar terlihat apa yang sebenarnya terbaca di pin.
+        // rata = tegangan setelah perataan (dasar persen); selisih besar dengan baterai= menunjukkan derau/beban.
+        Serial.printf("[BATT] baterai=%.2fV rata=%.2fV %d%% (pin %d) | charger=%.2fV %s (pin %d)\n", batteryRawVolts,
+            batteryVoltageFiltered, batteryPercent, batteryAdcPin, chargeInputVolts, batteryCharging ? "TERCOLOK" : "lepas",
+            chargeDetectPin);
+    }
 }
 
 // Gambar header: ikon status di kiri dan kanan, jam sesi / lama menyala di tengah.
@@ -2428,8 +2578,37 @@ static_assert(MAX_WORKERS + 14 <= 255, "GEO_MAX_TAGS harus muat di uint8_t");
 const uint32_t GEO_TAG_SCAN_TIMEOUT_MS = 30000;
 // Saat tap kartu, iTag terdeteksi yang belum dipakai otomatis diikat ke personel itu untuk sesi ini.
 const uint32_t GEO_BIND_WINDOW_MS = 30000;
-struct GeoTag { char mac[18]; int rssi; uint32_t seen; uint32_t seenScanMs; };
+// MAC disimpan 6 byte (urutan tampilan, byte tertinggi dulu), bukan teks 18 byte: 64 tag x 2 salinan
+// hemat 2 KB heap agar BLE tetap bisa init dengan kapasitas 50 personel.
+struct GeoTag { uint8_t mac[6]; int8_t rssi; uint32_t seen; uint32_t seenScanMs; };
+static_assert(sizeof(GeoTag) == 16, "GeoTag harus tetap 16 byte");
 GeoTag geoTags[GEO_MAX_TAGS] = {};
+
+// Teks MAC "AA:BB:CC:DD:EE:FF" (format worker.bleMac dan backend) dari 6 byte GeoTag.
+void geoMacText(const uint8_t mac[6], char out[18]) {
+    snprintf(out, 18, "%02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
+// Ubah teks MAC "AA:BB:CC:DD:EE:FF" (besar/kecil huruf bebas) menjadi 6 byte; false bila format tidak
+// valid. Parser manual: sscanf menambah ~11 KB flash dan memakan stack loop yang hanya 8 KB.
+bool geoParseMac(const char *text, uint8_t out[6]) {
+    if (!text) return false;
+    for (uint8_t i = 0; i < 6; ++i) {
+        uint8_t value = 0;
+        for (uint8_t k = 0; k < 2; ++k) {
+            char c = *text++;
+            uint8_t nibble;
+            if (c >= '0' && c <= '9') nibble = c - '0';
+            else if (c >= 'A' && c <= 'F') nibble = c - 'A' + 10;
+            else if (c >= 'a' && c <= 'f') nibble = c - 'a' + 10;
+            else return false;
+            value = (uint8_t)((value << 4) | nibble);
+        }
+        out[i] = value;
+        if (i < 5 && *text++ != ':') return false;
+    }
+    return true;
+}
 uint8_t geoTagCount = 0;
 portMUX_TYPE geoMux = portMUX_INITIALIZER_UNLOCKED;
 uint32_t geoScanHeartbeat = 0, geoOverflowSeen = 0;
@@ -2437,7 +2616,8 @@ bool geoScanCompleted = false, geoOverflow = false;
 uint32_t geoAdvertisements = 0, geoTagAdvertisements = 0;
 uint32_t geoActiveScanTotalMs = 0;
 // Snapshot nomor BLE per personel untuk layar dan laporan backend (dilindungi geoMux).
-struct GeoSlotSnap { char mac[18]; char sid[12]; char uid[24]; bool present; bool pending; int rssi; };
+// UID kartu RD6300 selalu 10 karakter heksadesimal (sama dengan NetworkJob.uid[16]); rssi 1 byte.
+struct GeoSlotSnap { char mac[18]; char sid[12]; char uid[16]; int8_t rssi; bool present; bool pending; };
 GeoSlotSnap geoSlotSnap[MAX_WORKERS] = {};
 uint8_t geoSlotSnapCount = 0;
 volatile uint32_t geoSnapVersion = 0;
@@ -2526,9 +2706,9 @@ class GeoAdvertCallbacks : public NimBLEScanCallbacks {
         portEXIT_CRITICAL(&geoMux);
 
         const uint8_t *address = device->getAddress().getVal();
+        const uint8_t macBytes[6] = { address[5], address[4], address[3], address[2], address[1], address[0] };
         char mac[18];
-        snprintf(mac, sizeof(mac), "%02X:%02X:%02X:%02X:%02X:%02X",
-            address[5], address[4], address[3], address[2], address[1], address[0]);
+        geoMacText(macBytes, mac);
         if (!geoAllowedMac(mac)) return;
         if (advertisedNameContains(device, "WATCH") || advertisedNameContains(device, "HAYLOU") ||
             advertisedNameContains(device, "BAND") || advertisedNameContains(device, "BUDS") ||
@@ -2539,19 +2719,20 @@ class GeoAdvertCallbacks : public NimBLEScanCallbacks {
             advertisedNameContains(device, "ITAG") || advertisedNameContains(device, "ISEARCH");
 
         uint32_t now = millis();
+        const int8_t rssi = (int8_t)constrain(device->getRSSI(), -128, 127);
         portENTER_CRITICAL(&geoMux);
         if (itag) ++geoTagAdvertisements;
         for (uint8_t i = 0; i < geoTagCount; ++i) {
-            if (strcasecmp(mac, geoTags[i].mac) == 0) {
-                geoTags[i].seen = now; geoTags[i].rssi = device->getRSSI();
+            if (memcmp(macBytes, geoTags[i].mac, sizeof(macBytes)) == 0) {
+                geoTags[i].seen = now; geoTags[i].rssi = rssi;
                 geoTags[i].seenScanMs = geoActiveScanTotalMs;
                 portEXIT_CRITICAL(&geoMux); return;
             }
         }
         if (itag) {
             if (geoTagCount < GEO_MAX_TAGS) {
-                memcpy(geoTags[geoTagCount].mac, mac, sizeof(mac));
-                geoTags[geoTagCount].rssi = device->getRSSI();
+                memcpy(geoTags[geoTagCount].mac, macBytes, sizeof(macBytes));
+                geoTags[geoTagCount].rssi = rssi;
                 geoTags[geoTagCount].seenScanMs = geoActiveScanTotalMs;
                 geoTags[geoTagCount++].seen = now;
             } else { geoOverflow = true; geoOverflowSeen = now; }
@@ -2686,10 +2867,29 @@ void geoScanTask(void *unused) {
             Serial.printf("[BLE] scan window adverts=%lu itag_candidates=%lu tags=%u scan_ms=%lu heap=%u\n",
                 (unsigned long)advertisements, (unsigned long)tagAdvertisements,
                 tagCount, (unsigned long)activeScanMs, (unsigned int)ESP.getFreeHeap());
+            bleTaskStackFree = (int32_t)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t));
             lastDiagnosticsAt = now;
         }
         vTaskDelay(pdMS_TO_TICKS(100));
     }
+}
+
+// Flag HEAP_DEBUG=1 (config SD): tiap 10 detik cetak heap bebas, blok terbesar, heap terendah sejak
+// menyala, sisa stack tiap task, dan status BLE, untuk mengukur margin heap langsung di alat.
+void serviceHeapDebug() {
+    static uint32_t lastAt = 0;
+    if (!heapDebugEnabled || uint32_t(millis() - lastAt) < 10000) return;
+    lastAt = millis();
+    auto stackFree = [](TaskHandle_t task) -> int {
+        return task ? (int)(uxTaskGetStackHighWaterMark(task) * sizeof(StackType_t)) : -1;
+    };
+    Serial.printf("[HEAP] free=%u largest=%u min=%u | stack_free loop=%d net=%d photo=%d ble=%d | "
+        "ble init=%d halted=%d need_free=%u need_block=%u\n",
+        (unsigned int)ESP.getFreeHeap(), (unsigned int)ESP.getMaxAllocHeap(), (unsigned int)ESP.getMinFreeHeap(),
+        (int)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t)),  // NULL = task loop sendiri
+        stackFree(networkTaskHandle), stackFree(photoSyncTaskHandle), (int)bleTaskStackFree,
+        bleStackInitialized ? 1 : 0, bleHalted ? 1 : 0,
+        (unsigned int)BLE_INIT_MIN_FREE_HEAP, (unsigned int)BLE_INIT_MIN_BLOCK);
 }
 
 // Hitung tag mekanik yang terdeteksi.
@@ -2724,6 +2924,14 @@ void serviceGeofence() {
     bool healthy = completed && !overflow && uint32_t(now - heartbeat) <= GEO_SCANNER_STALE_MS;
     int taps = geoMechanicsTapped();
 
+    // Status "sudah terikat ke personel" per tag dihitung sekali (teks MAC hanya dibuat di sini).
+    static bool tagBound[GEO_MAX_TAGS];
+    for (int t = 0; t < count; ++t) {
+        char text[18];
+        geoMacText(tags[t].mac, text);
+        tagBound[t] = geoMacBoundInQueue(text);
+    }
+
     // Nomor BLE = urutan tap. iTag terkuat yang belum dipakai langsung diikat ke personel yang tap,
     // tanpa syarat jarak. Personel "TANPA iTAG" otomatis mendapat iTag baru yang muncul selama sesi.
     bool queueChanged = false;
@@ -2742,11 +2950,12 @@ void serviceGeofence() {
         }
         int best = -1;
         for (int t = 0; t < count; ++t) {
-            if (geoMacBoundInQueue(tags[t].mac)) continue;
+            if (tagBound[t]) continue;
             if (best < 0 || tags[t].rssi > tags[best].rssi) best = t;
         }
         if (best >= 0) {
-            strlcpy(worker.bleMac, tags[best].mac, sizeof(worker.bleMac));
+            geoMacText(tags[best].mac, worker.bleMac);
+            tagBound[best] = true;
             worker.bleBindSince = 0;
             queueChanged = true;
             boundThisPass = true;
@@ -2776,8 +2985,11 @@ void serviceGeofence() {
         int rssi = 0;
         if (pending) anyPending = true;
         if (worker.bleMac[0]) {
-            for (int t = 0; t < count; ++t) {
-                if (strcasecmp(tags[t].mac, worker.bleMac) == 0) { present = true; rssi = tags[t].rssi; break; }
+            uint8_t workerMac[6];
+            if (geoParseMac(worker.bleMac, workerMac)) {
+                for (int t = 0; t < count; ++t) {
+                    if (memcmp(tags[t].mac, workerMac, sizeof(workerMac)) == 0) { present = true; rssi = tags[t].rssi; break; }
+                }
             }
         } else if (!pending) {
             ++untagged;
@@ -2788,9 +3000,11 @@ void serviceGeofence() {
     }
     int unknown = 0;
     for (int t = 0; t < count; ++t) {
-        if (geoMacBoundInQueue(tags[t].mac)) continue;
+        if (tagBound[t]) continue;
         ++unknown;
-        mix(tags[t].mac);
+        char text[18];
+        geoMacText(tags[t].mac, text);
+        mix(text);
     }
     mix(healthy ? "H" : "U");
 
@@ -2855,12 +3069,12 @@ void reportBlePresence() {
 
     // Salinan di heap sementara: stack NetworkTask disisakan untuk TLS, dan array static akan
     // memakan heap permanen. Semua dilepas sebelum HTTPS dimulai.
-    struct MacText { char v[18]; };
+    struct MacBytes { uint8_t v[6]; };
     String payload;
     uint8_t slotCount, tagCount;
     {
         std::unique_ptr<GeoSlotSnap[]> slots(new (std::nothrow) GeoSlotSnap[MAX_WORKERS]);
-        std::unique_ptr<MacText[]> macs(new (std::nothrow) MacText[GEO_MAX_TAGS]);
+        std::unique_ptr<MacBytes[]> macs(new (std::nothrow) MacBytes[GEO_MAX_TAGS]);
         if (!slots || !macs) return;  // heap sempit: coba lagi pada panggilan berikutnya
         portENTER_CRITICAL(&geoMux);
         slotCount = geoSlotSnapCount;
@@ -2878,7 +3092,11 @@ void reportBlePresence() {
         doc["id_box"] = getDeviceId();
         doc["scan_ok"] = geoHealthy;
         JsonArray tags = doc.createNestedArray("ble_tags");
-        for (uint8_t i = 0; i < tagCount; ++i) tags.add((const char *)macs[i].v);
+        for (uint8_t i = 0; i < tagCount; ++i) {
+            char text[18];
+            geoMacText(macs[i].v, text);
+            tags.add(String(text));  // String selalu disalin ArduinoJson; buffer text dipakai ulang
+        }
         JsonArray slotArray = doc.createNestedArray("ble_slots");
         for (uint8_t i = 0; i < slotCount; ++i) {
             JsonObject slot = slotArray.createNestedObject();
@@ -2889,7 +3107,7 @@ void reportBlePresence() {
             else slot["mac"] = nullptr;
             slot["present"] = slots[i].present;
             slot["pending"] = slots[i].pending;
-            if (slots[i].present) slot["rssi"] = slots[i].rssi;
+            if (slots[i].present) slot["rssi"] = (int)slots[i].rssi;
         }
         serializeJson(doc, payload);
     }
@@ -3546,6 +3764,7 @@ void displayCardNotification(String uid, String name, String role, String status
     while (millis() - startNotify < displayDuration) {
         server.handleClient();
         feedGPS();
+        serviceHeaderTick();
         if (notificationCardInterrupt(uid)) break;
         if (millis() - startNotify > 200 && readADKeypadRaw() != KEY_NONE) break;
         if (waitingPhoto && photoKnownMissing(uid)) {
@@ -3632,6 +3851,7 @@ void displayErrorCardPopup(String uid, String title, String name, String role, S
     while (millis() - startNotify < NOTIFICATION_ERROR_DURATION) {
         server.handleClient();
         feedGPS();
+        serviceHeaderTick();
         if (notificationCardInterrupt(uid)) break;
         if (millis() - startNotify > 200 && readADKeypadRaw() != KEY_NONE) break;
         delay(5);
@@ -3658,6 +3878,7 @@ void displayMenuWarning(const String &title, const String &hint) {
     while (millis() - startNotify < NOTIFICATION_ERROR_DURATION) {
         server.handleClient();
         feedGPS();
+        serviceHeaderTick();
         if (millis() - startNotify > 200 && readADKeypadRaw() != KEY_NONE) break;
         delay(5);
     }
@@ -3835,6 +4056,7 @@ bool handleFuelmanTap(const String &uid, WorkerInfo &card) {
     while (millis() - startNotify < 1200) {
         server.handleClient();
         feedGPS();
+        serviceHeaderTick();
         if (notificationCardInterrupt(uid)) break;
         delay(5);
     }
@@ -4791,8 +5013,18 @@ void uploadOfflineLogsSDCard() {
         Serial.printf("[TELEMETRY] Offline replay event=%s uid=%s occurred_at=%lu => HTTP %d\n",
             event.c_str(), uid.c_str(), (unsigned long)occurredAt, httpCode);
 
-        // 4xx selain timeout/rate-limit tidak akan pernah diterima; buang agar antrean tidak macet.
-        bool permanentReject = httpCode >= 400 && httpCode < 500 && httpCode != 408 && httpCode != 429;
+        // Hanya isi record yang ditolak (400 format, 413 terlalu besar, 422 tidak valid) yang dibuang agar antrean
+        // tidak macet. 401/403/404 berarti pengaturan (device_id belum terdaftar di dashboard, URL server salah):
+        // record tetap di SD dan dikirim ulang setelah pengaturan dibetulkan, jadi tap offline tidak hilang.
+        bool permanentReject = httpCode == 400 || httpCode == 413 || httpCode == 422;
+        if (httpCode == 401 || httpCode == 403 || httpCode == 404) {
+            static uint32_t lastConfigWarnAt = 0;
+            if (lastConfigWarnAt == 0 || uint32_t(millis() - lastConfigWarnAt) >= 60000) {
+                lastConfigWarnAt = millis();
+                Serial.printf("[TELEMETRY] Offline replay ditahan HTTP %d: pastikan box %s terdaftar di dashboard; "
+                    "data tetap di SD\n", httpCode, getDeviceId().c_str());
+            }
+        }
         if ((httpCode >= 200 && httpCode < 300) || permanentReject) {
             if (permanentReject) {
                 Serial.printf("[TELEMETRY] Offline record rejected permanently HTTP %d event=%s\n",
@@ -5881,6 +6113,7 @@ void runRelayCountdown(bool exitMode) {
         while (millis() - startTick < waitDuration) {
             server.handleClient();
             feedGPS();
+            serviceHeaderTick();  // jam header tetap berjalan selama hitung mundur
             vTaskDelay(pdMS_TO_TICKS(15));
         }
     }
@@ -7360,11 +7593,17 @@ void setup() {
     
     photoSyncQueue = xQueueCreate(MAX_RAM_USERS, sizeof(PhotoSyncJob));
     if (!photoSyncMutex || !photoSyncQueue ||
-        xTaskCreatePinnedToCore(photoSyncTask, "PhotoSync", 8192, NULL, 1, NULL, 0) != pdPASS) {
+        xTaskCreatePinnedToCore(photoSyncTask, "PhotoSync", 8192, NULL, 1, &photoSyncTaskHandle, 0) != pdPASS) {
         Serial.println("[PHOTO_SYNC] Background photo cache unavailable");
         photoSyncQueue = NULL;
+        photoSyncTaskHandle = NULL;
     }
-    if (xTaskCreatePinnedToCore(networkTaskCore0, "NetworkTask", 14336, NULL, 1, NULL, 0) != pdPASS) {}
+    if (xTaskCreatePinnedToCore(networkTaskCore0, "NetworkTask", 14336, NULL, 1, &networkTaskHandle, 0) != pdPASS) {
+        networkTaskHandle = NULL;
+    }
+    Serial.printf("[HEAP] boot selesai free=%u largest=%u min=%u ble_min_free=%u debug=%d\n",
+        (unsigned int)ESP.getFreeHeap(), (unsigned int)ESP.getMaxAllocHeap(), (unsigned int)ESP.getMinFreeHeap(),
+        (unsigned int)BLE_INIT_MIN_FREE_HEAP, heapDebugEnabled ? 1 : 0);
     logAuditAsync("SYS_INIT", "SYSTEM");
     clearMainScreenArea();
     
@@ -7477,6 +7716,54 @@ void serviceRfidInput() {
     }
 }
 
+// Pembaruan header tiap detik (jam sesi / lama menyala, baterai, ikon status) dan animasi pengisian baterai.
+// Dipanggil dari loop() dan dari layar yang menunggu di tempat (hitung mundur relay, notifikasi kartu), karena
+// selama layar itu tampil loop() tidak berjalan dan jam header ikut berhenti lalu meloncat setelahnya.
+void serviceHeaderTick() {
+    if (millis() - lastClockUpdateMillis >= 1000) {
+        lastClockUpdateMillis = millis();
+        updateHeaderClock();
+        serviceBattery();
+        serviceHeapDebug();
+        bool wifiNow = WiFi.status() == WL_CONNECTED && WiFi.localIP().toString() != "0.0.0.0";
+        bool gpsNow = hasValidGpsFix();
+        bool sdNow = sdCardMounted;
+        bool bleNow = geoHealthy && (geoCount > 0);
+        // Peringatan baterai lemah (<= 20%, tidak sedang mengisi) membuat ikon petir berkedip tiap detik.
+        bool batteryBlink = batteryPercent >= 0 && batteryPercent <= 20 && !batteryCharging;
+
+        static bool lastGpsState = false;
+        static bool lastSdState = false;
+        static bool lastWifiState = false;
+        static bool lastBleState = false;
+        static bool lastBleHealthy = false;
+        static int lastGeoCount = -1;
+        static int lastBatteryPercent = -2;
+        static bool lastCharging = false;
+
+        if (gpsNow != lastGpsState || sdNow != lastSdState || wifiNow != lastWifiState || bleNow != lastBleState || geoHealthy != lastBleHealthy || geoCount != lastGeoCount ||
+            batteryPercent != lastBatteryPercent || batteryCharging != lastCharging || batteryBlink) {
+            lastGpsState = gpsNow; lastSdState = sdNow; lastWifiState = wifiNow; lastBleState = bleNow; lastGeoCount = geoCount;
+            lastBleHealthy = geoHealthy;
+            lastBatteryPercent = batteryPercent; lastCharging = batteryCharging;
+            drawHeaderStatus();
+        }
+    }
+
+    // Animasi isi baterai saat charger tercolok (gaya charger ponsel): hanya ikon baterai yang digambar ulang.
+    static uint32_t lastChargeAnimAt = 0;
+    if (batteryCharging) {
+        if (millis() - lastChargeAnimAt >= BATTERY_CHARGE_ANIM_MS) {
+            lastChargeAnimAt = millis();
+            batteryChargeAnimFrame = (batteryChargeAnimFrame + 1) % (BATTERY_CHARGE_ANIM_STEPS + 1);
+            drawBatteryIndicator(HEADER_RIGHT_EDGE, batteryPercent, true, false);
+            restoreHeaderTextStyle();
+        }
+    } else {
+        batteryChargeAnimFrame = 0;
+    }
+}
+
 void loop() {
     serviceRfidInput();
     serviceBleInitWatchdog();
@@ -7549,35 +7836,7 @@ void loop() {
         }
     }
     
-    // Timer 1 detik: update jam sesi dan refresh status badge BLE/GPS/SD/WiFi
-    if (millis() - lastClockUpdateMillis >= 1000) {
-        lastClockUpdateMillis = millis();
-        updateHeaderClock();
-        serviceBattery();
-        bool wifiNow = WiFi.status() == WL_CONNECTED && WiFi.localIP().toString() != "0.0.0.0";
-        bool gpsNow = hasValidGpsFix();
-        bool sdNow = sdCardMounted;
-        bool bleNow = geoHealthy && (geoCount > 0);
-        // Peringatan baterai lemah (<= 20%, tidak sedang mengisi) membuat ikon petir berkedip tiap detik.
-        bool batteryBlink = batteryPercent >= 0 && batteryPercent <= 20 && !batteryCharging;
-
-        static bool lastGpsState = false;
-        static bool lastSdState = false;
-        static bool lastWifiState = false;
-        static bool lastBleState = false;
-        static bool lastBleHealthy = false;
-        static int lastGeoCount = -1;
-        static int lastBatteryPercent = -2;
-        static bool lastCharging = false;
-
-        if (gpsNow != lastGpsState || sdNow != lastSdState || wifiNow != lastWifiState || bleNow != lastBleState || geoHealthy != lastBleHealthy || geoCount != lastGeoCount ||
-            batteryPercent != lastBatteryPercent || batteryCharging != lastCharging || batteryBlink) {
-            lastGpsState = gpsNow; lastSdState = sdNow; lastWifiState = wifiNow; lastBleState = bleNow; lastGeoCount = geoCount;
-            lastBleHealthy = geoHealthy;
-            lastBatteryPercent = batteryPercent; lastCharging = batteryCharging;
-            drawHeaderStatus();
-        }
-    }
+    serviceHeaderTick();
     
     static uint32_t lastPhotoRetryAt = 0;
     bool photoScreen = currentState == STATE_SUPERVISOR_VALID ||

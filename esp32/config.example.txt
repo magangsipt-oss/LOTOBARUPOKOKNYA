@@ -12,17 +12,37 @@ WIFI_2_PASS=replace-with-fallback-password
 # Optional: override the API base URL. Use HTTPS in production.
 # SERVER=https://your-server.example
 
-# Optional battery indicator on the header (needs extra wiring, see below).
-# Without these lines the header shows the battery icon with "--" instead of guessing.
-# BATTERY_ADC_PIN: free ADC1 pin wired to the battery through a voltage divider (32, 35, 36 or 39).
-# BATTERY_DIVIDER: battery voltage / pin voltage, e.g. 100k (battery side) + 100k (to GND) = 2.0.
-#   Keep the pin below ~3.1 V: a 1-cell Li-ion (4.2 V max) with 2.0 gives 2.1 V.
-# CHARGE_PIN: charger status pin, e.g. TP4056 "CHRG" (open-drain, LOW while charging).
-#   Pin 32 uses the internal pull-up; pins 35/36/39 need a 10k pull-up resistor to 3V3.
-# CHARGE_ACTIVE: LOW (default, TP4056 CHRG) or HIGH.
-#   Modules without a CHRG pad (USB-C charge + boost boards): take 5V from the USB input
-#   through 10k (to 5V) + 20k (to GND) into the pin and set CHARGE_ACTIVE=HIGH.
+# Battery indicator on the header: 3S Li-ion pack (18650 cells + 12.6V BMS: full 12.6 V, nominal 11.1 V)
+# watched by two identical voltage-sensor modules (resistor dividers such as "Voltage Sensor 0-25V").
+# Defaults below apply without these lines.
+#   Battery module: input to the battery red (+) wire -> BATTERY_ADC_PIN (default 35).
+#   Charger module: input to the charger +DC input    -> CHARGE_PIN      (default 32).
+#   Join every GND: battery (-), charger (-), both modules and the ESP32.
+#   Label both wires on the box: swapping them swaps the logic.
+# Pins must be ADC1 (32, 35, 36 or 39); any other value, e.g. -1, turns that sensor off.
+# SAFETY: the ESP32 pin must stay below 3.3 V. With divider 5 that means at most ~16 V at the
+#   module input. Measure the charger adapter with no load before wiring it; if it is higher,
+#   use a module with a larger ratio or add a 3.3 V zener clamp on the pin.
+# *_DIVIDER: module input voltage / pin voltage (0-25V module = 5.0). To calibrate, compare the
+#   "[BATT] baterai=" Serial log with a multimeter and scale the divider by multimeter / log.
+# BATTERY_CELLS: Li-ion cells in series (3 for a 12.6V BMS). The percent follows the Li-ion
+#   curve per cell: about 9.8 V = 0%, 11.5 V = 50%, 12.6 V = 100% for 3S.
+#   While charging the voltage rises, so the percent reads high until the charger is unplugged.
+# CHARGE_MIN_V: charger counts as plugged in when its +DC reads at or above this voltage.
+#   If the +DC still shows a voltage with the adapter unplugged (back-feed from the battery),
+#   raise it above the battery full voltage, e.g. 13.0.
 # BATTERY_ADC_PIN=35
-# BATTERY_DIVIDER=2.0
+# BATTERY_DIVIDER=5.0
+# BATTERY_CELLS=3
 # CHARGE_PIN=32
-# CHARGE_ACTIVE=LOW
+# CHARGE_DIVIDER=5.0
+# CHARGE_MIN_V=4.0
+
+# Diagnostics and BLE heap tuning (optional).
+# HEAP_DEBUG=1 prints "[HEAP] free=... largest=... min=... stack_free ..." every 10 s on Serial
+#   (115200). Use it to measure the real heap margin, e.g. with 50 personnel tapped in.
+# BLE_MIN_FREE_HEAP: free heap (bytes) required before the BLE scanner starts (default 34000,
+#   allowed 24000-60000). The largest free block must also be at least 9000 bytes. If Serial
+#   shows "[BLE] Init postponed", compare its free= value with this setting.
+# HEAP_DEBUG=1
+# BLE_MIN_FREE_HEAP=34000
