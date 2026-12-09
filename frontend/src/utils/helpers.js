@@ -90,23 +90,31 @@ export const formatWaktuDowntime = (totalDetik) => {
   return [jam, menit, detik].map(value => String(value).padStart(2, '0')).join(':');
 };
 
-export const resolveProfilePhotoUrl = photo => {
+// 'assets/default-avatar.png' hanya penanda "tanpa foto" di database; filenya tidak ada di build,
+// jadi jangan pernah dipakai sebagai src (selalu 404). Gantinya avatar inisial tanpa request jaringan.
+const NO_PHOTO_VALUES = new Set(['null', 'assets/default-avatar.png']);
+
+export const resolveProfilePhotoUrl = (photo, nama) => {
   const value = String(photo || '').trim();
   const base = API_BASE_URL;
-  if (!value || value === 'assets/default-avatar.png') return 'assets/default-avatar.png';
+  if (!value || NO_PHOTO_VALUES.has(value)) return getInitialAvatar(nama);
   if (/^data:image\/(jpeg|png|webp);base64,/.test(value)) return value;
   if (value.startsWith('api/uploads/')) return `${base}/legacy-uploads/${value.slice(12)}`;
   if (value.startsWith('uploads/')) return `${base}/${value}`;
   if (/^[A-Za-z0-9_.-]+$/.test(value)) return `${base}/uploads/user_profiles/${value}`;
-  return 'assets/default-avatar.png';
+  return getInitialAvatar(nama);
 };
 
 export const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
+// Personel yang tercatat tanpa foto langsung memakai inisial: server pasti menjawab 404, dan tiap
+// permintaan foto ikut menghabiskan kuota request akun yang login (daftar ratusan personel → HTTP 429).
 export const resolveUserPhotoUrl = (profile, fallbackPhoto) => {
+  const photo = fallbackPhoto || profile?.foto;
+  if (photo != null && NO_PHOTO_VALUES.has(String(photo).trim())) return getInitialAvatar(profile?.nama);
   const uid = String(profile?.rfidUid || profile?.rfid_uid || profile?.uid || '').trim();
   if (uid) return `${API_BASE_URL}/users/photo/${encodeURIComponent(uid)}`;
-  return resolveProfilePhotoUrl(fallbackPhoto || profile?.foto);
+  return resolveProfilePhotoUrl(photo, profile?.nama);
 };
 
 export const getInitialAvatar = (name) => {

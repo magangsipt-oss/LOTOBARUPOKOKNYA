@@ -29,3 +29,19 @@ test('switching boxes replaces hardware and clears absent personnel data', async
   assert.deepEqual(boxHardwareSnapshot({ queue: 'null' }).queue, []);
   assert.deepEqual(boxHardwareSnapshot({ queue: '{"invalid":true}' }).queue, []);
 });
+
+test('personnel recorded without a photo use initials instead of requesting a guaranteed 404', async () => {
+  const { resolveUserPhotoUrl, resolveProfilePhotoUrl } = await import('../../frontend/src/utils/helpers.js');
+  const noPhoto = { nama: 'Budi Santoso', rfidUid: '0000157279', foto: 'assets/default-avatar.png' };
+  const initials = resolveUserPhotoUrl(noPhoto, noPhoto.foto);
+  assert.match(initials, /^data:image\/svg\+xml/);
+  assert.ok(decodeURIComponent(initials).includes('>BS<'));
+  assert.match(resolveUserPhotoUrl({ ...noPhoto, foto: 'null' }), /^data:image\/svg\+xml/);
+  // Foto tersimpan, atau status foto belum diketahui, tetap diminta ke server.
+  assert.match(resolveUserPhotoUrl({ ...noPhoto, foto: 'uploads/user_profiles/0000157279-a.jpg' }), /\/users\/photo\/0000157279$/);
+  assert.match(resolveUserPhotoUrl({ nama: 'X', rfidUid: '0000157279' }), /\/users\/photo\/0000157279$/);
+  // Penanda database tidak pernah dipakai sebagai src (filenya tidak ada di build).
+  for (const value of ['', undefined, 'assets/default-avatar.png', '../weird path']) {
+    assert.doesNotMatch(resolveProfilePhotoUrl(value, 'A'), /default-avatar/);
+  }
+});

@@ -209,6 +209,8 @@ const userController = {
     try {
       const uid = String(req.params.uid || '').trim();
       if (!uid) return res.status(400).send('UID wajib diisi');
+      // Boleh disimpan browser sebentar (termasuk 404) agar pindah halaman tidak meminta ulang semua foto.
+      res.set('Cache-Control', 'private, max-age=60');
 
       // Parse ESP32 query params: ?size=160&quality=78&fit=cover
       const size = Math.min(Math.max(parseInt(req.query.size, 10) || 512, 16), 2048);
@@ -273,7 +275,7 @@ const userController = {
     } catch (error) {
       if (error.code === 'ENOENT') return res.status(404).send('Foto tidak ditemukan');
       console.error('Error getPhoto:', error.message);
-      return res.status(500).send('Gagal mengambil foto');
+      return res.set('Cache-Control', 'no-store').status(500).send('Gagal mengambil foto');
     }
   },
 

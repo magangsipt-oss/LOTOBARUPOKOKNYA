@@ -116,8 +116,12 @@ export function createApp() {
 
   app.use('/api', authentication);
   // Independent budgets per authenticated principal; polling clients behind one NAT do not share a quota.
-  app.use('/api', rateLimit({ windowMs: 60 * 1000, limit: 300,
-    keyGenerator: req => req.auth.type === 'device' ? `device:${req.auth.boxId}` : `user:${req.auth.user.sid}`,
+  const principalKey = req => req.auth.type === 'device' ? `device:${req.auth.boxId}` : `user:${req.auth.user.sid}`;
+  const isPhotoRequest = req => req.method === 'GET' && req.path.startsWith('/users/photo/');
+  app.use('/api', rateLimit({ windowMs: 60 * 1000, limit: 300, keyGenerator: principalKey, skip: isPhotoRequest,
+    standardHeaders: 'draft-7', legacyHeaders: false }));
+  // Foto punya kuota sendiri: daftar personel yang panjang tidak boleh menghabiskan kuota data dashboard.
+  app.use('/api', rateLimit({ windowMs: 60 * 1000, limit: 1200, keyGenerator: principalKey, skip: req => !isPhotoRequest(req),
     standardHeaders: 'draft-7', legacyHeaders: false }));
   app.use('/api', authorization);
   app.use('/api', (_req, res, next) => { res.setHeader('Cache-Control', 'no-store'); next(); });

@@ -76,6 +76,7 @@ test('photo endpoint crops LCD JPEG photos to a square without changing the stor
     statusCode: 200,
     status(code) { this.statusCode = code; return this; },
     type(value) { this.contentType = value; return this; },
+    set(name, value) { this.headers = { ...this.headers, [name.toLowerCase()]: value }; return this; },
     send(body) { this.body = body; return this; },
   };
 
@@ -87,6 +88,7 @@ test('photo endpoint crops LCD JPEG photos to a square without changing the stor
 
     assert.equal(response.statusCode, 200);
     assert.equal(response.contentType, 'jpeg');
+    assert.equal(response.headers['cache-control'], 'private, max-age=60');
     assert.ok(Buffer.isBuffer(response.body));
     assert.equal(response.body[0], 0xFF);
     assert.equal(response.body[1], 0xD8);
