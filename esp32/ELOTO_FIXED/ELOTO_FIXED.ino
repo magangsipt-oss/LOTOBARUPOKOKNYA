@@ -719,6 +719,7 @@ bool batteryCharging = false;
 const uint8_t BATTERY_CHARGE_ANIM_STEPS = 4;
 const uint32_t BATTERY_CHARGE_ANIM_MS = 500;
 uint8_t batteryChargeAnimFrame = 0;
+bool batteryLowBlinkOn = true;     // fase kedip isi baterai lowbat, dibalik tiap detik di serviceHeaderTick()
 float batteryVoltageFiltered = 0.0f;
 // Di bagian datar kurva Li-ion (3,73-3,80 V/sel = 20-40%) selisih 10 mV per sel (30 mV baterai, 6 mV di pin ADC)
 // sudah 3%, sedangkan derau ADC ESP32 dan lonjakan beban (Wi-Fi, SIM808, solenoid) lebih besar dari itu. Isi
@@ -1370,8 +1371,7 @@ void drawWifiStatus(int16_t cx, bool connected) {
     if (!connected) drawHeaderCross(cx + 10, cy - 2);
 }
 
-// Ikon petir kecil 7x11 px untuk di dalam badan baterai: tanda sedang diisi daya, atau peringatan
-// "isi daya" saat baterai <= 20%.
+// Ikon petir kecil 7x11 px untuk di dalam badan baterai: tanda sedang diisi daya.
 void drawChargeBolt(int16_t cx, int16_t cy, uint16_t color) {
     tft.fillTriangle(cx + 1, cy - 5, cx - 3, cy + 1, cx + 1, cy + 1, color);
     tft.fillTriangle(cx - 1, cy - 1, cx + 3, cy - 1, cx - 2, cy + 5, color);
@@ -1386,8 +1386,9 @@ uint16_t batteryFillColor(int level) {
 
 // Baterai gaya ponsel 34x14 px, setinggi ikon header lain (dasar di HEADER_ICON_BOTTOM), kepala di kanan.
 // Isi tumbuh dari kiri: hijau > 75%, kuning 21-75%, merah <= 20%. Saat mengisi, isi hijau bergerak dari
-// persen sekarang sampai penuh lalu mengulang (batteryChargeAnimFrame). Petir dan angka persen (Font 2)
-// berdampingan di tengah badan: petir menyala saat mengisi, berkedip saat <= 20%. Tanpa sensor: "--".
+// persen sekarang sampai penuh lalu mengulang (batteryChargeAnimFrame). Saat <= 20% tanpa charger, isi merah
+// berkedip (gaya ponsel lowbat; blinkOn = fase tampil), angka tetap. Petir (7x11) hanya saat mengisi, di
+// samping angka persen (Font 2) di tengah badan. Tanpa sensor: "--".
 void drawBatteryIndicator(int16_t rightX, int percent, bool charging, bool blinkOn) {
     const int16_t w = 34, h = 14, r = 3;
     const int16_t x = rightX - 3 - w;
@@ -1396,14 +1397,18 @@ void drawBatteryIndicator(int16_t rightX, int percent, bool charging, bool blink
     tft.fillRect(x - 3, 0, 480 - (x - 3), HEADER_H, HEADER_PAPER);
     bool known = percent >= 0;
     int level = known ? constrain(percent, 0, 100) : 0;
+    bool lowWarning = known && level <= 20 && !charging;
     int fillLevel = charging
         ? level + (100 - level) * batteryChargeAnimFrame / BATTERY_CHARGE_ANIM_STEPS
         : level;
     tft.fillRoundRect(x, y, w, h, r, HEADER_DIM);
     tft.fillRect(x + w + 1, y + 4, 2, h - 8, fillLevel >= 100 ? HEADER_INK : HEADER_DIM);
-    if ((known || charging) && fillLevel > 0) {
+    // Lowbat: isi digambar hanya di fase tampil; minimal 4 px (juga di 0%) agar kedipnya tetap terlihat.
+    bool drawFill = lowWarning ? blinkOn : ((known || charging) && fillLevel > 0);
+    if (drawFill) {
         int16_t fillW = (int16_t)(w * fillLevel / 100);
-        if (fillW < 2) fillW = 2;
+        const int16_t minFillW = lowWarning ? 4 : 2;
+        if (fillW < minFillW) fillW = minFillW;
         uint16_t fillColor = charging ? HEADER_CHARGE : batteryFillColor(level);
         // Isi merah diberi bingkai merah muda 1 px agar tidak menyatu dengan latar header yang merah.
         const int16_t inset = (fillColor == HEADER_LOW) ? 1 : 0;
@@ -1412,17 +1417,14 @@ void drawBatteryIndicator(int16_t rightX, int percent, bool charging, bool blink
         tft.fillRoundRect(x + inset, y + inset, w - 2 * inset, h - 2 * inset, r - inset, fillColor);
         tft.resetViewport();
     }
-    // Petir + angka dipusatkan sebagai satu kelompok di dalam badan. Saat peringatan baterai lemah, ruang
-    // petir tetap dipesan agar angka tidak bergeser kiri-kanan ketika petir berkedip.
-    bool lowWarning = known && level <= 20 && !charging;
-    bool reserveBolt = charging || lowWarning;
+    // Petir (saat mengisi) + angka dipusatkan sebagai satu kelompok di dalam badan.
     const int16_t boltW = 7, boltGap = 1;
     String label = known ? String(level) : String("--");
     tft.setTextFont(2);  // angka 8 px per digit: "100" + petir muat di badan 34 px
     tft.setTextSize(1);
-    int16_t boltSpace = reserveBolt ? boltW + boltGap : 0;
+    int16_t boltSpace = charging ? boltW + boltGap : 0;
     int16_t left = x + (w - (boltSpace + tft.textWidth(label))) / 2;
-    if (charging || (lowWarning && blinkOn)) drawChargeBolt(left + boltW / 2, cy, HEADER_INK);
+    if (charging) drawChargeBolt(left + boltW / 2, cy, HEADER_INK);
     tft.setTextDatum(ML_DATUM);
     tft.setTextColor(HEADER_INK);  // putih, serasi dengan ikon header lain
     tft.drawString(label, left + boltSpace, cy);
@@ -1453,7 +1455,7 @@ void drawHeaderStatus() {
     drawSdCardIcon(84, sdCardMounted);
     bool wifiReady = WiFi.status() == WL_CONNECTED && WiFi.localIP().toString() != "0.0.0.0";
     drawWifiStatus(410, wifiReady);  // jarak ke baterai ~10 px, setara jarak antar-ikon di kiri
-    drawBatteryIndicator(HEADER_RIGHT_EDGE, batteryPercent, batteryCharging, (millis() / 1000) % 2 == 0);
+    drawBatteryIndicator(HEADER_RIGHT_EDGE, batteryPercent, batteryCharging, batteryLowBlinkOn);
     restoreHeaderTextStyle();
 }
 
@@ -7731,8 +7733,9 @@ void serviceHeaderTick() {
         bool gpsNow = hasValidGpsFix();
         bool sdNow = sdCardMounted;
         bool bleNow = geoHealthy && (geoCount > 0);
-        // Peringatan baterai lemah (<= 20%, tidak sedang mengisi) membuat ikon petir berkedip tiap detik.
+        // Peringatan baterai lemah (<= 20%, tidak sedang mengisi) membuat isi baterai berkedip tiap detik.
         bool batteryBlink = batteryPercent >= 0 && batteryPercent <= 20 && !batteryCharging;
+        batteryLowBlinkOn = batteryBlink ? !batteryLowBlinkOn : true;
 
         static bool lastGpsState = false;
         static bool lastSdState = false;
